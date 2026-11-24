@@ -6,7 +6,7 @@ import sys
 from nltk.corpus import stopwords
 
 from common.heartbeat import HeartbeatServer
-from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ
+from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ, declare_control_queues
 from common.middleware.middleware_rabbitmq import PREFETCH_COUNT
 from common.publisher import ReconnectingPublisher
 from text_processor import TextProcessor
@@ -49,9 +49,11 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("pika").setLevel(logging.WARNING)
     HeartbeatServer(int(os.environ["HEARTBEAT_PORT"])).start()
+    declare_control_queues(RABBITMQ_HOST, CONTROL_EXCHANGE, TEXT_PROCESSOR_AMOUNT)
     text_queue = MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, TEXT_QUEUE)
     control_input = MessageMiddlewareExchangeRabbitMQ(
-        RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{TEXT_PROCESSOR_ID}"]
+        RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{TEXT_PROCESSOR_ID}"],
+        queue_name=f"{CONTROL_EXCHANGE}.{TEXT_PROCESSOR_ID}",
     )
     control_output = ReconnectingPublisher(
         lambda: MessageMiddlewareExchangeRabbitMQ(

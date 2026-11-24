@@ -88,9 +88,9 @@ Se detectan las siguientes entidades de cómputo. Cada una se describe en detall
 | Entidad | Estado | Qué hace |
 |---|---|---|
 | Gateway | con estado | Mantiene la conexión y el estado de las cinco consultas de cada cliente, publica los batches en la cola de los clasificadores y le devuelve los resultados. |
-| Clasificador | sin estado | Decide el período y el idioma de cada artículo, recorta las columnas y lo reparte entre las consultas. Resuelve Q1. |
-| Filter biography | sin estado | Deja pasar los artículos que mencionan "biography" o "biographie" (Q2). |
-| Buscador de imágenes | sin estado | Baja la imagen de cada artículo de Q2. |
+| Clasificador | journal durable | Decide el período y el idioma de cada artículo, recorta las columnas y lo reparte entre las consultas. Resuelve Q1. |
+| Filter biography | journal durable | Deja pasar los artículos que mencionan "biography" o "biographie" (Q2). |
+| Buscador de imágenes | journal y payloads durables | Baja la imagen de cada artículo de Q2. |
 | Text processor | sin estado | Saca las palabras únicas de cada abstract, sin stopwords, y las cuenta (Q3, Q4 y Q5). |
 | Contador de palabras | con estado | Junta, por palabra, en cuántos artículos aparece y en qué idiomas (Q3 y Q4). |
 | Join Q3 | con estado | Junta las palabras compartidas de todos los contadores (Q3). |
@@ -284,40 +284,36 @@ flowchart LR
 
 ## Q2
 
-A la cola compartida `bio` llegan artículos creados hasta 2020, con name, url, sections e image_url. Q2 se resuelve en dos etapas que escalan por separado: el filtro de biografías y la descarga de imágenes.
+El filtro selecciona `biography` o `biographie` en `sections`, conserva el orden
+de entrada y asigna posiciones estables dentro de cada batch `b<n>:b`.
+Guarda antes del ACK los pedidos completos y un manifiesto con la cantidad de
+trabajos, incluso cuando no hay coincidencias. Reenvía los controles de los
+clasificadores al gateway sin cambiar sus identidades.
 
-**Filter biography (N instancias)**
+El descargador guarda cada pedido antes del ACK. Un único hilo procesa trabajos
+y publica salidas; no inicia otra descarga mientras queda una salida pendiente.
+Al recuperar trabajo sin decisión consulta al gateway antes de la caché o HTTP.
+Un éxito o descarte ya guardado se publica directamente con los mismos bytes.
+Los payloads privados se sincronizan antes del journal y se eliminan después
+de guardar la confirmación. La caché compartida sigue siendo una optimización.
 
-1. Todas las instancias consumen de la misma cola `bio`.
-2. Busca "biography" o "biographie" en el string completo de `sections`, sin distinguir mayúsculas y usando ambas palabras para todos los artículos. La búsqueda incluye títulos, texto y enlaces, y se hace directamente sobre el string.
-3. Para cada coincidencia publica name, url e image_url en la cola compartida `imagenes`, conservando `client_id` y `gateway_id`. Agrupa los pedidos con límites de filas y bytes, incluido el mensaje JSON completo.
-
-**Buscador de imágenes (N instancias)**
-
-1. Todas las instancias consumen de la misma cola `imagenes`. Cada instancia procesa un batch por vez y mantiene una sola descarga activa en un hilo aparte; el hilo consumidor sigue atendiendo RabbitMQ y publica los resultados.
-2. Primero consulta la caché persistente de imágenes, compartida por las réplicas. Si encuentra la URL, usa los bytes guardados. Cuando falta una imagen, la descarga desde `image_url` y guarda la descarga exitosa en la caché. La caché se puede desactivar por configuración.
-3. Las solicitudes HTTP usan un User-Agent que identifica al sistema. Los timeouts, errores de conexión, HTTP 429 y 5xx se reintentan con espera exponencial y respetando `Retry-After`, hasta obtener la imagen o recibir SIGTERM.
-4. Cada imagen obtenida genera un resultado de Q2 con name, url y los bytes originales, representados como una lista de enteros de 0 a 255. Lo publica en la cola de resultados del gateway del cliente, elegido por `gateway_id`.
-5. Las URL inválidas, otros errores HTTP, las respuestas vacías o que no son imágenes y los resultados que superan el límite de bytes se descartan.
-
-Los resultados de Q2 salen a medida que se procesa cada imagen. Una misma imagen en caché se reutiliza entre artículos; cada resultado conserva el nombre y la URL del artículo correspondiente.
+El gateway acepta la primera decisión válida por trabajo. Envía al cliente una
+fila por éxito y ninguna por descarte. Q2 termina con cobertura completa de
+clasificadores, un manifiesto por biografía y una decisión por posición. No hay
+EOF de filtros o descargadores. Las cinco consultas completas producen
+CLIENT_DONE, que habilita la limpieza durable después de finalizar las operaciones
+activas. Detalle: [recuperación de Q2](recuperacion_q2.md).
 
 ```mermaid
 flowchart LR
-    CL["Clasificadores<br/>(N instancias)"] -- "name, url, sections,<br/>image_url (hasta 2020)" --> QBIO[["Cola compartida<br/>bio"]]
-    CL --> QTX[["Cola compartida<br/>texto"]]
-    QTX --> OTRAS["Otras consultas<br/>(Q3, Q4 y Q5)"]
-
-    QBIO --> BIO["Filter biography<br/>(N instancias)"]
-    BIO -- "name, url, image_url<br/>(biography o biographie)" --> QIMG[["Cola compartida<br/>imagenes"]]
-    QIMG --> IMG["Buscador de imágenes<br/>(N instancias)"]
-
-    IMG -. "consulta / guarda" .-> CACHE[("Caché persistente<br/>de imágenes<br/>(disco compartido)")]
-    IMG -. "GET image_url<br/>si falta en caché" .-> WM[("upload.wikimedia.org")]
-    IMG -- "Q2: name, url,<br/>bytes de la imagen<br/>por gateway_id" --> QR[["Cola de resultados"]]
-
-    classDef resto stroke-dasharray: 5 5
-    class OTRAS resto
+    CL[Clasificadores] --> B[(bio)] --> F[Filtros con journal]
+    F --> I[(imagenes)] --> D[Descargadores con journal y payloads]
+    F -- Manifiestos y controles del clasificador --> R[(resultados.gateway)]
+    D -- Éxito, descarte o consulta de estado --> R --> G[Gateway]
+    G -- Estado y CLIENT_DONE --> DC[(control_image_downloader.id)] --> D
+    G -- CLIENT_DONE --> FC[(control_filter_biography.id)] --> F
+    D --> C[(Caché compartida)]
+    D --> HTTP[HTTP completo]
 ```
 
 ## Del texto a las colas de Q3, Q4 y Q5
@@ -567,7 +563,7 @@ flowchart LR
 
 # Propagación de EOF
 
-Cuando termina de enviar los artículos, el cliente manda `END_OF_DATA`. El gateway publica un único EOF en la cola compartida `clasificacion`, con la cantidad de batches enviados. La finalización se coordina mediante EOF, LATE_EOF y conteos de mensajes de cada etapa.
+Cuando termina de enviar los artículos, el cliente manda `END_OF_DATA`. El gateway publica un único EOF en la cola compartida `clasificacion`, con la cantidad de batches enviados. Q1 y Q2 coordinan cobertura por identidades; Q3–Q5 conservan EOF, LATE_EOF y conteos por etapa. Las reglas de conteos siguientes describen Q3–Q5; para Q2 rige el protocolo de manifiestos y decisiones explicado arriba.
 
 ## Datos de los avisos
 
@@ -584,10 +580,10 @@ Las cantidades cuentan mensajes o batches, no artículos ni palabras. Un LATE_EO
 
 ## Reglas
 
-1. **Colas compartidas y control.** Los clasificadores comparten `clasificacion`; los filtros, `bio`; los descargadores, `imagenes`; y los Text processor, `texto`. La réplica que recibe un aviso de la etapa anterior lo reenvía por el exchange de control de su grupo. Cada réplica recibe una copia. Los clasificadores difunden el EOF del gateway; los otros tres grupos difunden EOF y LATE_EOF de sus orígenes anteriores.
+1. **Colas compartidas y control.** Los clasificadores comparten `clasificacion`; los filtros, `bio`; los descargadores, `imagenes`; y los Text processor, `texto`. La réplica que recibe un aviso de la etapa anterior lo reenvía por el exchange de control de su grupo. Cada réplica recibe una copia. Los clasificadores difunden el EOF del gateway y Text processor difunde controles de clasificadores. Los filtros los reenvían directamente al gateway; sus controles propios y los del descargador llevan CLIENT_DONE y respuestas de estado.
 2. **Origen y procesamiento.** `UpstreamTracker` registra cada EOF inicial una sola vez por origen y cliente. Cuando la etapa usa un total global, además espera que la suma de `processed` sea igual a `total`. Así, los EOF iniciales pueden llegar antes de que se haya procesado todo el trabajo anunciado.
-3. **Recepción en colas por instancia.** Los contadores, Average y los comparadores también verifican que los mensajes recibidos coincidan con la suma de `sent`. Join Q3, Top 20 final y el gateway para Q3, Q4 y Q5 verifican orígenes y recepción; su referencia de recepción es la suma de `sent` de sus productores. El gateway para Q1 y Q2 verifica además el total global de procesamiento.
-4. **Trabajo tardío.** Una réplica con cola compartida puede procesar un batch después de haber publicado su EOF. Después de publicar los datos de ese batch, manda LATE_EOF con los incrementos de procesamiento y salida. Los consumidores suman esas correcciones antes de completar sus condiciones de finalización. El descargador de imágenes difiere su EOF mientras tiene una descarga activa de ese cliente.
+3. **Recepción en colas por instancia.** Los contadores, Average y los comparadores también verifican que los mensajes recibidos coincidan con la suma de `sent`. Join Q3, Top 20 final y el gateway para Q3, Q4 y Q5 verifican orígenes y recepción; su referencia de recepción es la suma de `sent` de sus productores. El gateway usa Q1Tracker y Q2Tracker para las coberturas por identidad de esas consultas.
+4. **Trabajo tardío.** Una réplica con cola compartida puede procesar un batch después de haber publicado su EOF. Después de publicar los datos de ese batch, manda LATE_EOF con los incrementos de procesamiento y salida. Los consumidores suman esas correcciones antes de completar sus condiciones de finalización. Q2 declara trabajos mediante manifiestos y no genera EOF de descargador.
 5. **Destinos de cada aviso.** Para una etapa con cola compartida se publica un aviso en esa cola y sus consumidores lo difunden por control. Los Text processor mandan avisos a todos los contadores y comparadores, incluidos los destinos con cero datos, y al Average elegido por hash del cliente. Los contadores mandan sus avisos al Join Q3 y al Top 20 final elegidos por hash del cliente. Average envía las estadísticas finales a la cola durable de cada comparador.
 6. **Estado de coordinación.** Los orígenes y conteos se mantienen en memoria. Los archivos de los contadores, Join Q3 y comparadores guardan sus filas de datos. Cada etapa libera los datos al completar su trabajo; las etapas con cola compartida conservan temporalmente una marca del cliente para emitir correcciones por batches tardíos. Average y los comparadores guardan una marca de hasta 1024 clientes terminados para ignorar los mensajes que lleguen después.
 7. **Fin de resultados.** El gateway mantiene un tracker por cliente y consulta. Envía `QUERY_DONE` cuando se completan los orígenes y conteos de esa consulta, y `ALL_DONE` cuando terminó la entrada y se completaron las cinco consultas.
@@ -599,15 +595,15 @@ El número de orígenes se combina con las condiciones de procesamiento y recepc
 | Nodo | Orígenes de EOF esperados | Qué publica al coordinar la finalización |
 |---|---|---|
 | Clasificador | 1 EOF del gateway, difundido por control | su EOF en `texto`, `bio` y resultados de Q1; emite LATE_EOF si procesa batches tardíos |
-| Filter biography | todos los clasificadores, vía control | su EOF en `imagenes`, con correcciones por trabajo tardío |
-| Buscador de imágenes | todos los filtros, vía control | su EOF de Q2 después de terminar su trabajo activo; puede emitir correcciones por batches tardíos |
+| Filter biography | controles de clasificadores en `bio` | manifiestos y relay durable al gateway; no genera EOF |
+| Buscador de imágenes | pedidos con IDs; estado y CLIENT_DONE por control | una decisión por trabajo; no genera EOF |
 | Text processor | todos los clasificadores, vía control | su EOF a todos los contadores y comparadores y al Average del cliente, con correcciones por trabajo tardío |
 | Contador de palabras | todos los Text processor | palabras compartidas y top local, seguidos de EOF al Join Q3 y al Top 20 final del cliente |
 | Join Q3 | todos los contadores | resultados de Q3 y un único EOF de Q3 |
 | Top 20 final | todos los contadores | resultados de Q4 y un único EOF de Q4 |
 | Promedio | todos los Text processor | estadísticas finales exactas en la cola durable de cada comparador |
 | Comparador | todos los Text processor, más estadísticas finales y archivo pendiente recorrido | resultados y EOF de Q5 |
-| Gateway | Q1: todos los clasificadores; Q2: todos los descargadores; Q3: 1; Q4: 1; Q5: todos los comparadores | QUERY_DONE por consulta y ALL_DONE al completar la entrada y las cinco consultas |
+| Gateway | Q1: todos los clasificadores; Q2: clasificadores, manifiestos y decisiones; Q3: 1; Q4: 1; Q5: todos los comparadores | QUERY_DONE por consulta y ALL_DONE al completar la entrada y las cinco consultas |
 
 ## Ejemplo
 

@@ -1,4 +1,5 @@
 import argparse
+import copy
 import json
 import os
 import subprocess
@@ -6,6 +7,8 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from tests.runtime_config import isolate_state, expected_consumers, expected_controls
 
 
 parser = argparse.ArgumentParser(description='Exercise Q2 with real HTTP downloads and a warm file cache.')
@@ -31,7 +34,11 @@ names = ['rabbitmq'] + [f'{kind}_{index}' for kind in ('classifier', 'filter_bio
                          for index in range(2)]
 services = {}
 for name in names:
-    service = base['services'][name]
+    group = name.rsplit('_', 1)[0]
+    service = copy.deepcopy(base['services'].get(name, base['services'].get(group + '_0')))
+    if group in ('classifier', 'filter_biography', 'image_downloader'):
+        service['environment'][group.upper() + '_ID'] = name.rsplit('_', 1)[1]
+        service['environment'][group.upper() + '_AMOUNT'] = '2'
     service.pop('container_name', None)
     service.pop('ports', None)
     service.pop('networks', None)
@@ -43,10 +50,11 @@ for name in names:
                                       PYTHONPATH='/instrument:/app', Q2_HTTP_TRACE=f'/test_artifacts/http-{name}.jsonl')
         service['volumes'] = [f'{cache}:/cache/q2', f'{scripts}:/instrument:ro', f'{output}:/test_artifacts']
     services[name] = service
+isolate_state(services, output)
 services['driver'] = {
     'image': 'tp-q2-live-downloader', 'entrypoint': ['python3', '/instrument/driver.py'],
-    'environment': {'PYTHONPATH': '/repo/src', 'PYTHONUNBUFFERED': '1',
-                    'Q2_TEST_TIMEOUT_SECONDS': str(arguments.timeout)},
+    'environment': {'PYTHONPATH': '/repo:/repo/src:/repo/src/gateway', 'PYTHONUNBUFFERED': '1',
+                    'Q2_TEST_TIMEOUT_SECONDS': str(arguments.timeout), 'CLASSIFIER_AMOUNT': '2', 'IMAGE_DOWNLOADER_AMOUNT': '2'},
     'volumes': [f'{root}:/repo:ro', f'{scripts}:/instrument:ro', f'{output}:/test_artifacts'],
     'profiles': ['test'],
 }
@@ -87,9 +95,8 @@ try:
         bindings = command(compose + ['exec', '-T', 'rabbitmq', 'rabbitmqctl', '-q', 'list_bindings', 'source_name'],
                            timeout=30, capture=True).stdout
         bound = Counter(line.strip() for line in bindings.splitlines())
-        if (all(counts.get(name) == 2 for name in ('clasificacion', 'bio', 'imagenes'))
-                and all(bound[name] == 2 for name in ('control_clasificador', 'control_filter_biography',
-                                                       'control_image_downloader'))):
+        if (all(counts.get(name) == count for name, count in expected_consumers(services).items())
+                and all(bound[name] == count for name, count in expected_controls(services).items())):
             break
         if time.monotonic() >= deadline:
             raise TimeoutError(f'Q2 workers were not ready: {counts}; {bound}')
@@ -119,10 +126,12 @@ try:
         report['warm'] = json.loads((output / 'warm/report.json').read_text())
         report['warm_http_requests'] = sum(event['event'] == 'start' for events in trace_events().values()
                                           for event in events) - report['cold_http_requests']
-        cold_rows = {row[1]: row[2:] for client in report['cold']['clients'].values() for row in client['actual']}
+        snapshot = {item['url']: [item['sha256'], item['bytes']] for item in report['cache_check']['images']}
+        expected_warm = {url: snapshot[client['image_urls'][url]] for client in report['cold']['clients'].values()
+                         for _, url, _, _ in client['actual']}
         warm_rows = {row[1]: row[2:] for client in report['warm']['clients'].values() for row in client['actual']}
         report['cache_passed'] = (report['cold_http_requests'] > 0
-                                  and report['warm_http_requests'] == 0 and cold_rows == warm_rows)
+                                  and report['warm_http_requests'] == 0 and expected_warm == warm_rows)
         report['passed'] = warm.returncode == 0 and report['cache_passed'] and report['throttle_passed']
     print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
 except Exception as error:
@@ -139,9 +148,13 @@ finally:
                                   stderr=subprocess.STDOUT, timeout=60)
             (output / 'containers.log').write_text(logs.stdout)
         finally:
-            cleanup = subprocess.run(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '5'],
-                                     timeout=90, check=False)
-            report['cleanup_completed'] = cleanup.returncode == 0
+            try:
+                cleanup = subprocess.run(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '5'],
+                                         timeout=180, check=False)
+                report['cleanup_completed'] = cleanup.returncode == 0
+            except subprocess.TimeoutExpired as error:
+                report['cleanup_completed'] = False
+                report['cleanup_error'] = str(error)
             report['passed'] = report['passed'] and report['cleanup_completed']
     (output / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
     print(f'Report saved: {output / "report.json"}', flush=True)

@@ -1,14 +1,13 @@
 import random
 import unittest
+from unittest.mock import Mock, patch
 
 from classifier import classify
-from common.eof import UpstreamTracker
-from common.protocol import internal
+from common.protocol import external, internal
 from common.protocol.articles import Article
 from download import DownloadError
-from filter_biography import FilterBiography
-from image_downloader import ImageDownloader
-from tests.q2_fakes import ConsumerQueue, GroupControl, OutputQueue
+from results import Results
+from tests.q2_fakes import drain_downloader, drain_filter, make_downloader, make_filter, noop, source_control
 
 
 def make_articles():
@@ -27,120 +26,63 @@ def make_articles():
     ]
 
 
-def classifier_streams(client_id, gateway_id, articles, batch_size):
-    batches = [articles[i:i + batch_size] for i in range(0, len(articles), batch_size)]
-    streams = []
-    for classifier in range(2):
-        mine = batches[classifier::2]
-        stream = []
-        for batch in mine:
+class Q2PipelineTest(unittest.TestCase):
+    def run_pipeline(self, articles, filters, downloaders, seed):
+        rng = random.Random(seed)
+        filters = [make_filter(self, max_rows=1) for _ in range(filters)]
+        messages = []
+        batches = [articles[i:i + 2] for i in range(0, len(articles), 2)]
+        processed, sent = [[], []], [[], []]
+        for index, batch in enumerate(batches):
+            origin = index % 2
+            processed[origin].append(f"b{index}")
             bios = classify(batch)[1]
             if bios:
-                stream.append(internal.encode_bios(client_id, gateway_id, bios))
-        stream.append(internal.encode_eof(
-            client_id, gateway_id, f"classifier_{classifier}", len(mine), len(batches), len(stream),
-        ))
-        streams.append(stream)
-    return streams
+                sent[origin].append(f"b{index}:b")
+                messages.append(internal.encode_bios("c1", 0, bios, f"b{index}:b"))
+        for origin in range(2):
+            messages.append(source_control(origin=origin, processed=processed[origin], bios=sent[origin], total=len(batches)))
+        messages += messages[:]
+        rng.shuffle(messages)
+        for body in messages:
+            worker = rng.choice(filters)
+            worker._on_message(body, noop, noop)
+        for worker in filters:
+            drain_filter(worker)
 
-
-def interleave(streams, rng):
-    streams = [list(stream) for stream in streams]
-    messages = []
-    while any(streams):
-        stream = rng.choice([stream for stream in streams if stream])
-        messages.append(stream.pop(0))
-    return messages
-
-
-class Q2PipelineTest(unittest.TestCase):
-
-    def run_pipeline(self, clients, filters=2, downloaders=2, batch_size=2, seed=0, delay_bio=False, delay_image=False):
-        rng = random.Random(seed)
-        images, filter_control = OutputQueue(), GroupControl()
-        filter_workers = [
-            FilterBiography(i, ConsumerQueue(), None, filter_control, images, 2, 2, 1000)
-            for i in range(filters)
-        ]
-        filter_control.workers = filter_workers
-        streams = [stream for client, gateway, articles in clients
-                   for stream in classifier_streams(client, gateway, articles, batch_size)]
-        messages = interleave(streams, rng)
-        if delay_bio:
-            index = next(i for i, message in enumerate(messages) if internal.decode(message)[0] == internal.MsgType.BIOS)
-            messages.append(messages.pop(index))
-        for i, message in enumerate(messages):
-            worker = filter_workers[i % filters]
-            worker._bio_queue.deliver(worker, message)
-            for peer in filter_workers:
-                peer._bio_queue.pump()
-        results, downloader_control = {}, GroupControl()
-
-        def fetch(url, *, stop_event):
+        def fetch(url, **kwargs):
             if url == "broken":
-                raise DownloadError("404")
-            return url.encode("utf-8") + bytes(range(256))
+                raise DownloadError("http_404")
+            return url.encode() + bytes(range(256))
 
-        def open_results(gateway_id):
-            return results.setdefault(gateway_id, OutputQueue())
+        workers = [make_downloader(self, fetch=fetch) for _ in range(downloaders)]
+        requests = [body for worker in filters for body in worker.test_images.messages]
+        rng.shuffle(requests)
+        for body in requests:
+            worker = rng.choice(workers)
+            worker._on_message(body, noop, noop)
+            drain_downloader(worker)
+        outputs = [body for worker in filters for body in worker.test_results.messages]
+        outputs += [body for worker in workers for body in worker.test_output.messages]
+        outputs += outputs[:]
+        rng.shuffle(outputs)
+        gateway = Results(lambda: None, {1: 2, 2: 2, 3: 1, 4: 1, 5: 1})
+        session = gateway.register("c1", Mock())
+        with patch.object(external, "send_message") as send:
+            gateway.finish_input("c1", len(batches))
+            for body in outputs:
+                gateway._on_message(body, noop, noop)
+        self.assertFalse(session.failed)
+        self.assertEqual(session.finished_queries, {2})
+        rows = [row for call in send.call_args_list if call.args[1] == external.MsgType.RESULTS
+                for row in external.deserialize(call.args[2])["rows"]]
+        expected = [(a.name, a.url, a.image["content_url"].encode() + bytes(range(256)))
+                    for a in articles if a.name in ("Ada", "Emilie")]
+        self.assertCountEqual([(name, url, bytes(data)) for name, url, data in rows], expected)
+        self.assertEqual(sum(call.args[1] == external.MsgType.QUERY_DONE for call in send.call_args_list), 1)
 
-        workers = [
-            ImageDownloader(i, ConsumerQueue(), None, downloader_control, open_results, fetch, filters, 10_000)
-            for i in range(downloaders)
-        ]
-        downloader_control.workers = workers
-        messages = list(images.messages)
-        if delay_image:
-            index = next(i for i, message in enumerate(messages) if internal.decode(message)[0] == internal.MsgType.IMAGES)
-            messages.append(messages.pop(index))
-        try:
-            for i, message in enumerate(messages):
-                worker = workers[i % downloaders]
-                worker._input_queue.deliver(worker, message)
-                if worker._active is not None:
-                    worker._input_queue.until(lambda: worker._active is None)
-                for peer in workers:
-                    peer._input_queue.pump()
-            for client, gateway, articles in clients:
-                expected = [(a.name, a.url, a.image["content_url"].encode("utf-8") + bytes(range(256)))
-                            for a in articles if a.name in ("Ada", "Emilie")]
-                actual = []
-                tracker = UpstreamTracker(downloaders, check_total=True, check_received=True)
-                for message in results[gateway].messages:
-                    kind, value = internal.decode(message)
-                    if value["client_id"] != client:
-                        continue
-                    self.assertEqual((value["query"], value["gateway_id"]), (2, gateway))
-                    if kind == internal.MsgType.RESULTS:
-                        actual.extend((name, url, bytes(data)) for name, url, data in value["rows"])
-                        tracker.add_message(client)
-                    elif kind == internal.MsgType.EOF:
-                        tracker.add_eof(value)
-                    elif kind == internal.MsgType.LATE_EOF:
-                        tracker.add_late_eof(value)
-                self.assertCountEqual(actual, expected)
-                self.assertTrue(tracker.is_complete(client), (client, tracker._clients))
-        finally:
-            for worker in workers:
-                worker.close()
-
-    def test_classifier_to_q2_result_and_completion(self):
-        self.run_pipeline([("c1", 0, make_articles())])
-
-    def test_clients_are_isolated_even_when_sharing_a_gateway(self):
-        self.run_pipeline([("a", 0, make_articles()), ("b", 4, make_articles()), ("c", 0, make_articles())])
-
-    def test_no_matches_and_empty_input_complete(self):
-        self.run_pipeline([("empty", 0, []), ("none", 0, make_articles()[2:])])
-
-    def test_result_is_independent_of_replica_counts_and_message_order(self):
+    def test_reordered_cross_replica_duplicates_and_empty_or_all_skip_inputs(self):
         for filters, downloaders in ((1, 1), (2, 3), (3, 2)):
-            for seed in range(3):
+            for seed, articles in enumerate((make_articles() * 2, [], make_articles()[2:])):
                 with self.subTest(filters=filters, downloaders=downloaders, seed=seed):
-                    self.run_pipeline([("c1", 0, make_articles() * 3)], filters, downloaders, seed + 1, seed)
-
-    def test_bio_batch_delayed_beyond_upstream_eof(self):
-        self.run_pipeline([("c1", 0, make_articles())], delay_bio=True)
-
-    def test_image_batch_delayed_beyond_upstream_eof(self):
-        self.run_pipeline([("c1", 0, make_articles())], delay_image=True)
+                    self.run_pipeline(articles, filters, downloaders, seed)

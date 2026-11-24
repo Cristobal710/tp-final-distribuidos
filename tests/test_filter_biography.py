@@ -2,8 +2,8 @@ import unittest
 from unittest.mock import patch
 
 from common.protocol import external, internal
-from filter_biography import FilterBiography, is_biography
-from tests.q2_fakes import ConsumerQueue, GroupControl, OutputQueue
+from filter_biography import is_biography
+from tests.q2_fakes import drain_filter, make_filter, source_control
 
 
 def bio(name="Ada", sections='[{"name":"Biography"}]'):
@@ -11,100 +11,87 @@ def bio(name="Ada", sections='[{"name":"Biography"}]'):
 
 
 class FilterBiographyTest(unittest.TestCase):
-
     def setUp(self):
-        self.input = ConsumerQueue()
-        self.output = OutputQueue()
-        self.control = GroupControl()
-        self.worker = FilterBiography(0, self.input, None, self.control, self.output, 2, 200, 1_000_000)
-        self.control.workers = [self.worker]
+        self.worker = make_filter(self)
 
-    def send(self, *bios, client_id="c1", gateway_id=3):
-        self.input.deliver(self.worker, internal.encode_bios(client_id, gateway_id, bios))
-
-    def eof(self, origin, processed=1, total=2, sent=1, client_id="c1", gateway_id=3):
-        self.input.deliver(self.worker, internal.encode_eof(client_id, gateway_id, origin, processed, total, sent))
-        self.input.pump()
+    def send(self, *bios, client_id="c1", gateway_id=3, bio_id="b0:b"):
+        self.worker.test_input.deliver(self.worker, internal.encode_bios(client_id, gateway_id, bios, bio_id))
 
     def test_case_insensitive_search_in_full_sections_string(self):
         for sections in ('[{"name":"BIOGRAPHY"}]', '[{"name":"Biographie"}]', "a biography section"):
-            with self.subTest(sections=sections):
-                self.assertTrue(is_biography(sections))
+            self.assertTrue(is_biography(sections))
         for sections in (None, "", "[]", '[{"name":"History"}]', {}, ["Biography"]):
-            with self.subTest(sections=sections):
-                self.assertFalse(is_biography(sections))
+            self.assertFalse(is_biography(sections))
 
-    def test_filters_and_drops_sections_preserving_metadata(self):
+    def test_filters_preserving_metadata_and_commits_before_ack(self):
         self.send(bio(), bio("Emilie", "Biographie"), bio("Other", "History"))
-        [message] = self.output.decoded(internal.MsgType.IMAGES)
-        self.assertEqual((message["client_id"], message["gateway_id"]), ("c1", 3))
-        self.assertEqual(message["images"], [internal.ImageRequest("Ada", "https://wiki/Ada", "https://images/Ada.png"),
-                                             internal.ImageRequest("Emilie", "https://wiki/Emilie", "https://images/Emilie.png")])
-        self.assertNotIn("sections", message)
-        self.assertEqual(self.input.acks, 1)
+        self.assertEqual(self.worker.test_input.acks, 1)
+        self.assertFalse(self.worker.test_images.messages)
+        drain_filter(self.worker)
+        [request] = self.worker.test_images.decoded()
+        self.assertEqual((request["client_id"], request["gateway_id"]), ("c1", 3))
+        self.assertEqual(request["job_ids"], ["b0:b:i0", "b0:b:i1"])
+        self.assertEqual([r.name for r in request["images"]], ["Ada", "Emilie"])
+        self.assertEqual(self.worker.test_results.decoded()[0]["jobs"], 2)
 
-    def test_dropped_and_empty_batches_count_as_processed_without_output(self):
+    def test_empty_and_no_matches_each_have_one_zero_manifest(self):
         self.send(bio(sections="History"))
-        self.send()
-        self.assertEqual(self.output.messages, [])
-        self.eof("classifier_0", processed=2, total=2, sent=2)
-        self.assertEqual(self.output.messages, [])
-        self.eof("classifier_1", processed=0, total=2, sent=0)
-        [eof] = self.output.decoded(internal.MsgType.EOF)
-        self.assertEqual((eof["processed"], eof["total"], eof["sent"]), (2, 2, 0))
+        self.send(bio_id="b1:b")
+        drain_filter(self.worker)
+        self.assertEqual(self.worker.test_images.messages, [])
+        self.assertEqual([v["jobs"] for v in self.worker.test_results.decoded()], [0, 0])
 
-    def test_complete_message_size_and_row_limits_are_enforced(self):
-        row = internal.ImageRequest(*bio()[:2], bio().image_url)
-        limit = len(internal.encode_images("c1", 3, [row]))
-        self.worker._max_bytes = limit
-        self.worker._max_rows = 2
-        self.send(bio(), bio(), bio("X" * 1000), bio())
-        images = self.output.decoded(internal.MsgType.IMAGES)
-        self.assertEqual(sum(len(value["images"]) for value in images), 3)
-        self.assertTrue(all(len(message) <= limit for message in self.output.messages))
-        self.assertEqual(self.worker._sent["c1"], 3)
+    def test_chunk_limits_include_ids_and_leave_job_ids_independent_of_chunking(self):
+        identities = []
+        for rows, size in ((1, 1000), (2, 1000), (200, 250)):
+            worker = make_filter(self, max_rows=rows, max_bytes=size)
+            worker.test_input.deliver(worker, internal.encode_bios("c1", 3, [bio()] * 5, "b7:b"))
+            drain_filter(worker)
+            requests = worker.test_images.decoded()
+            identities.append([job for request in requests for job in request["job_ids"]])
+            self.assertTrue(all(len(body) <= size for body in worker.test_images.messages))
+            self.assertTrue(all(len(request["rows"]) <= rows for request in requests))
+            self.assertEqual(worker.test_results.decoded()[0]["jobs"], 5)
+        self.assertEqual(identities, [[f"b7:b:i{i}" for i in range(5)]] * 3)
 
-    def test_batches_respect_max_rows(self):
-        self.worker._max_rows = 2
-        self.send(*[bio() for _ in range(5)])
-        self.assertEqual([len(value["images"]) for value in self.output.decoded()], [2, 2, 1])
+    def test_unrepresentable_job_stops_without_partial_commit(self):
+        self.worker = make_filter(self, max_bytes=200)
+        with self.assertRaises(ValueError):
+            self.send(bio("x" * 1000))
+        self.assertEqual(self.worker.test_input.acks, 0)
+        self.assertIsNone(self.worker._outbox.peek())
 
-    def test_waits_for_late_upstream_accounting(self):
-        self.eof("classifier_0", processed=0, total=1, sent=0)
-        self.eof("classifier_1", processed=0, total=1, sent=0)
-        self.assertEqual(self.output.messages, [])
+    def test_source_controls_preserve_classifier_identity_and_relay_once(self):
+        body = source_control()
+        for _ in range(2):
+            self.worker.test_input.deliver(self.worker, body)
+        drain_filter(self.worker)
+        [value] = self.worker.test_results.decoded()
+        self.assertEqual(value["msg_id"], "classifier_0:eof:bio")
+        self.assertEqual(value["stage"], "classifier")
+        self.assertEqual(value["query"], 2)
+        self.assertFalse(self.worker.test_images.messages)
+
+    def test_source_coverage_is_not_limited_by_image_request_batch_size(self):
+        self.worker = make_filter(self, max_bytes=200)
+        message = source_control(processed=tuple(f"b{i}" for i in range(100)), bios=(), total=100)
+        self.assertGreater(len(message), 200)
+        self.worker.test_input.deliver(self.worker, message)
+        drain_filter(self.worker)
+        self.assertEqual(self.worker.test_results.messages, [message])
+
+    def test_malformed_input_is_discarded(self):
+        for message in (b"invalid", internal.encode_bios("c1", 0, [bio()]), external.serialize({"type": 4, "client_id": "x"})):
+            self.worker.test_input.deliver(self.worker, message)
+        self.assertEqual(self.worker.test_input.acks, 3)
+        self.assertIsNone(self.worker._outbox.peek())
+
+    def test_publish_failure_preserves_committed_output(self):
         self.send(bio())
-        self.input.deliver(self.worker, internal.encode_late_eof("c1", 3, "classifier_0", 1, 1))
-        self.input.pump()
-        [eof] = self.output.decoded(internal.MsgType.EOF)
-        self.assertEqual((eof["processed"], eof["total"], eof["sent"]), (1, 1, 1))
-
-    def test_batch_after_local_eof_emits_late_eof(self):
-        self.eof("classifier_0", processed=1, total=1, sent=1)
-        self.eof("classifier_1", processed=0, total=1, sent=0)
-        self.send(bio())
-        [late] = self.output.decoded(internal.MsgType.LATE_EOF)
-        self.assertEqual((late["processed"], late["sent"]), (1, 1))
-
-    def test_clients_and_gateways_are_preserved(self):
-        self.send(bio(), client_id="a", gateway_id=0)
-        self.send(bio("Emilie", "Biographie"), client_id="b", gateway_id=8)
-        self.assertEqual([(m["client_id"], m["gateway_id"]) for m in self.output.decoded()], [("a", 0), ("b", 8)])
-
-    def test_malformed_input_is_acknowledged_and_discarded(self):
-        for message in (b"invalid", external.serialize({"type": 4, "client_id": "x", "rows": [[]]})):
-            self.input.deliver(self.worker, message)
-        self.assertEqual(self.input.acks, 2)
-        self.assertEqual(self.output.messages, [])
-
-    def test_publication_failure_leaves_input_unacknowledged(self):
-        with patch.object(self.output, "send", side_effect=RuntimeError("broker unavailable")):
-            with self.assertRaises(RuntimeError):
-                self.send(bio())
-        self.assertEqual(self.input.acks, 0)
-
-    def test_stop_and_close_release_owned_resources(self):
-        self.worker.stop()
-        self.worker.close()
-        self.assertTrue(self.input.stopped)
-        self.assertTrue(self.output.closed)
+        item = self.worker._outbox.peek()
+        with patch.object(self.worker.test_images, "send", side_effect=ConnectionError("offline")):
+            self.worker._send_one()
+        self.assertEqual(self.worker._outbox.peek(), item)
+        self.assertEqual(self.worker.test_input.acks, 1)
+        drain_filter(self.worker)
+        self.assertIsNone(self.worker._outbox.peek())

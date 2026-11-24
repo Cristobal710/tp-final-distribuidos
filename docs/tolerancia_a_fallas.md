@@ -1,5 +1,16 @@
 # Tolerancia a fallas: borrador de diseño
 
+> Estado de implementación: el clasificador/Q1 usa un journal por cliente y
+> una outbox durable, con ACK de entrada después del commit y publicación
+> posterior. Las cuatro familias de control usan colas durables por réplica.
+> El detalle vigente y las pruebas están en [Recuperación de Q1](recuperacion_q1.md).
+> El orden publicar/guardar/ACK, los snapshots y el límite de 1024 clientes
+> mencionados más abajo pertenecen al borrador original; no describen Q1.
+> Q2 implementa journals de filtro y descargador, manifiestos por biografía,
+> decisiones por trabajo y reenvío de payloads inmutables. Ver
+> [Recuperación de Q2](recuperacion_q2.md). El borrador siguiente tampoco describe
+> sus EOF ni su orden de persistencia. La recuperación de Q3–Q5 sigue pendiente.
+
 Tres **monitores** eligen un líder con **Bully**. El líder revisa a cada nodo con heartbeats y reinicia al que se cae. Cada nodo, al arrancar, **se reconstruye solo** desde lo que guardó en disco, y todo mensaje lleva un **id determinístico** para que reprocesar no duplique resultados.
 
 ## Qué pide el enunciado

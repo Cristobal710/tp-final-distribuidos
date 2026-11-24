@@ -116,3 +116,7 @@ test-q2-live:
 test-publisher:
 	python3 -m tests.run_publisher_check
 .PHONY: test-publisher
+
+test-q2-recovery:
+	python3 -m tests.run_q2_recovery_check
+.PHONY: test-q2-recovery

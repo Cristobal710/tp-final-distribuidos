@@ -16,7 +16,7 @@ services:
     image: tp-rabbitmq
     container_name: rabbitmq
     healthcheck:
-      test: rabbitmq-diagnostics check_port_connectivity
+      test: [CMD, su-exec, rabbitmq, rabbitmq-diagnostics, check_port_connectivity]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -37,6 +37,7 @@ services:
     environment:
       GATEWAY_ID: 0
       CLASSIFIER_AMOUNT: {CLASSIFIER_AMOUNT}
+      FILTER_BIOGRAPHY_AMOUNT: {FILTER_BIOGRAPHY_AMOUNT}
       IMAGE_DOWNLOADER_AMOUNT: {IMAGE_DOWNLOADER_AMOUNT}
       COMPARATOR_AMOUNT: {COMPARATOR_AMOUNT}
 
@@ -74,14 +75,12 @@ FOOTER = """  client_0:
 
 IMAGE_DOWNLOADER_EXTRA = """      DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
-    volumes:
-      - ./.cache/q2:/cache/q2
 """
 
 NODES = [
     ("classifier", ["CLASSIFIER_AMOUNT"], ""),
-    ("filter_biography", ["FILTER_BIOGRAPHY_AMOUNT", "CLASSIFIER_AMOUNT"], ""),
-    ("image_downloader", ["IMAGE_DOWNLOADER_AMOUNT", "FILTER_BIOGRAPHY_AMOUNT"], IMAGE_DOWNLOADER_EXTRA),
+    ("filter_biography", ["FILTER_BIOGRAPHY_AMOUNT"], ""),
+    ("image_downloader", ["IMAGE_DOWNLOADER_AMOUNT"], IMAGE_DOWNLOADER_EXTRA),
     ("text_processor", ["TEXT_PROCESSOR_AMOUNT", "CLASSIFIER_AMOUNT", "WORD_COUNTER_AMOUNT", "AVERAGE_AMOUNT",
                         "COMPARATOR_AMOUNT"], ""),
     ("average", ["AVERAGE_AMOUNT", "TEXT_PROCESSOR_AMOUNT", "COMPARATOR_AMOUNT"], ""),
@@ -111,6 +110,13 @@ def read_counts(path):
 
 
 def service(name, index, amounts, extra, counts):
+    if name in ("classifier", "filter_biography", "image_downloader"):
+        extra += ("      DATA_DIR: /data\n"
+                  "      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}\n"
+                  "    volumes:\n"
+                  f"      - ./.state/{name}_{index}:/data\n")
+        if name == "image_downloader":
+            extra += "      - ./.cache/q2:/cache/q2\n"
     variables = "".join(f"      {amount}: {counts[amount]}\n" for amount in amounts)
     return (f"  {name}_{index}:\n"
             f"    build:\n"
@@ -160,7 +166,7 @@ def chaos_service(targets):
 
 def render(counts):
     header = HEADER
-    for key in ("CLASSIFIER_AMOUNT", "IMAGE_DOWNLOADER_AMOUNT", "COMPARATOR_AMOUNT"):
+    for key in ("CLASSIFIER_AMOUNT", "FILTER_BIOGRAPHY_AMOUNT", "IMAGE_DOWNLOADER_AMOUNT", "COMPARATOR_AMOUNT"):
         header = header.replace(f"{{{key}}}", str(counts[key]))
     instances = [
         (name, index, amounts, extra)

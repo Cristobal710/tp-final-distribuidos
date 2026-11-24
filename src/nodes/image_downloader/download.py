@@ -43,7 +43,7 @@ def _check_cancelled(stop_event):
         raise DownloadCancelled()
 
 
-def _read_image(response, deadline, stop_event):
+def _read_image(response, deadline, stop_event, max_bytes=None):
     if not response.headers.get_content_type().lower().startswith("image/"):
         raise DownloadError("La respuesta no es una imagen")
     declared = response.headers.get("Content-Length")
@@ -53,6 +53,8 @@ def _read_image(response, deadline, stop_event):
         raise DownloadError("Content-Length invalido") from e
     if declared is not None and declared < 0:
         raise DownloadError("Content-Length invalido")
+    if max_bytes is not None and declared is not None and declared > max_bytes:
+        raise DownloadError("Imagen demasiado grande")
     data = bytearray()
     while True:
         _check_cancelled(stop_event)
@@ -62,6 +64,8 @@ def _read_image(response, deadline, stop_event):
         chunk = response.read1(CHUNK_BYTES)
         if not chunk:
             break
+        if max_bytes is not None and len(data) + len(chunk) > max_bytes:
+            raise DownloadError("Imagen demasiado grande")
         data.extend(chunk)
     if declared is not None and len(data) < declared:
         raise IncompleteRead(bytes(data), declared - len(data))
@@ -71,7 +75,7 @@ def _read_image(response, deadline, stop_event):
 
 
 def download_image(image_url, *, timeout, stop_event=None, retry_delay=1.0,
-                   throttle=None, cache=None):
+                   throttle=None, cache=None, max_bytes=None):
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("El timeout tiene que ser finito y positivo")
     if not math.isfinite(retry_delay) or retry_delay < 0:
@@ -88,23 +92,23 @@ def download_image(image_url, *, timeout, stop_event=None, retry_delay=1.0,
         request = Request(image_url, headers={"User-Agent": USER_AGENT})
     except ValueError as e:
         raise DownloadError(f"URL de imagen invalida: {e}") from e
-    if cache is not None:
-        cached = cache.get(image_url)
-        if cached is not None:
-            return cached
     attempt = 0
     backoff = retry_delay
     max_backoff = max(retry_delay, MAX_RETRY_DELAY_SECONDS)
     while True:
         attempt += 1
         _check_cancelled(stop_event)
+        if cache is not None:
+            cached = cache.get(image_url, max_bytes=max_bytes)
+            if cached is not None:
+                return cached
         if throttle is not None and not throttle.wait(stop_event):
             raise DownloadCancelled()
         delay = backoff
         try:
             deadline = time.monotonic() + timeout
             with urlopen(request, timeout=timeout) as response:
-                image = _read_image(response, deadline, stop_event)
+                image = _read_image(response, deadline, stop_event, max_bytes)
             if cache is not None:
                 cache.put(image_url, image)
             return image

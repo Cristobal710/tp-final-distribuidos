@@ -225,3 +225,8 @@ results/
 
 # Full-suite inputs, expected outputs and run reports
 .artifacts/
+.state/
+
+# Local Q2 planning documents
+/docs/q2_plan/
+/docs/plan_recuperacion_q2.md

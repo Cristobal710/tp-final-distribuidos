@@ -204,7 +204,7 @@ class InternalTest(unittest.TestCase):
     def test_q2_results_preserve_every_byte(self):
         image = bytes(range(256))
         row = internal.Q2Result("Ada", "https://wiki/Ada", list(image))
-        msg_type, value = internal.decode(internal.encode_results("c1", 2, 2, [row]))
+        msg_type, value = internal.decode(internal.encode_q2_outcome("c1", 2, "b0:b:i0", "success", [row]))
         self.assertEqual(msg_type, internal.MsgType.RESULTS)
         self.assertEqual((value["client_id"], value["gateway_id"], value["query"]), ("c1", 2, 2))
         self.assertEqual(bytes(value["rows"][0][2]), image)

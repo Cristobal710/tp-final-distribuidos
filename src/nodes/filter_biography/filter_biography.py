@@ -1,11 +1,11 @@
+import hashlib
 import logging
 import threading
+from dataclasses import dataclass, field
 
-from common.batching.row_chunks import chunk_rows
-from common.eof import UpstreamTracker
-from common.protocol import articles, external, internal
+from common.protocol import external, internal, q2
+from common.publisher.output_queue import OutputQueue
 
-STOP_POLL_SECONDS = 1
 
 def is_biography(sections):
     if not isinstance(sections, str):
@@ -14,132 +14,316 @@ def is_biography(sections):
     return "biography" in sections or "biographie" in sections
 
 
-class FilterBiography:
+@dataclass
+class _ClientState:
+    gateway_id: int
+    seen: dict = field(default_factory=dict)
+    closing: bool = False
 
-    def __init__(self, filter_id, bio_queue, control_input, control_output, image_queue,
-                 classifier_amount, max_rows, max_bytes, in_flight_messages=1):
-        if classifier_amount < 1 or max_rows < 1 or max_bytes < 1 or in_flight_messages < 1:
-            raise ValueError("Las cantidades y los limites tienen que ser positivos")
+
+class FilterBiography:
+    def __init__(self, filter_id, open_bio_queue, open_control_input, image_queue,
+                 open_results_queue, recovery_log, *, max_rows=200, max_bytes=1048576,
+                 max_pending_bytes=64 * 1024 * 1024, results_prefix="resultados",
+                 images_queue="imagenes", recovered=None, retry_seconds=1):
+        if min(max_rows, max_bytes, max_pending_bytes) < 1:
+            raise ValueError("Limites del filtro invalidos")
         self._origin = f"filter_biography_{filter_id}"
-        self._bio_queue = bio_queue
-        self._control_input = control_input
-        self._control_output = control_output
+        self._open_bio_queue = open_bio_queue
+        self._open_control_input = open_control_input
+        self._bio_queue = self._control_input = None
         self._image_queue = image_queue
-        self._max_rows = max_rows
-        self._max_bytes = max_bytes
-        self._in_flight_messages = in_flight_messages
-        self._classifiers = UpstreamTracker(classifier_amount, check_total=True, check_received=False)
-        self._processed = {}
-        self._sent = {}
-        self._finished = {}
-        self._processed_messages = 0
-        self._stopping = False
-        self._control_thread = threading.Thread(target=self._consume_control)
+        self._open_results_queue = open_results_queue
+        self._results_queues = {}
+        self._results_prefix = results_prefix
+        self._images_queue = images_queue
+        self._log = recovery_log
+        self._outbox = OutputQueue(recovery_log, retire_on_client_done=True)
+        self._max_rows, self._max_bytes = max_rows, max_bytes
+        self._max_pending_bytes = max_pending_bytes
+        self._config = dict(format=1, max_rows=max_rows, max_bytes=max_bytes,
+                            images_queue=images_queue, results_prefix=results_prefix)
+        self._clients, self._finished = {}, set()
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
+        self._stopping = threading.Event()
+        self._control_ready = threading.Event()
+        self._recovered = recovered
+        self._retry_seconds = retry_seconds
+        self._error = None
+        self._active = None
+        self._control_thread = threading.Thread(target=self._consume_control, name=self._origin + "-control")
+        self._sender_thread = threading.Thread(target=self._send_outputs, name=self._origin + "-outbox")
+
+    def recover(self):
+        with self._lock:
+            self._clients.clear()
+            self._finished.clear()
+            self._outbox = OutputQueue(self._log, retire_on_client_done=True)
+            for client_id, record in self._log.recover():
+                if record is None:
+                    self._finished.add(client_id)
+                else:
+                    self._validate_record(client_id, record)
+                    self._apply(client_id, record)
+            for client_id in self._finished:
+                self._log.finish(client_id)
+            self._finish_closing()
 
     def run(self):
-        logging.info("%s consumiendo biografias", self._origin)
+        self.recover()
         self._control_thread.start()
         try:
-            if not self._stopping:
-                self._bio_queue.start_consuming(self._on_message)
+            if not self._control_ready.wait(30):
+                raise TimeoutError("No arranco el control del filtro")
+            self._sender_thread.start()
+            self._bio_queue = self._open_bio_queue()
+            if not self._stopping.is_set():
+                if self._recovered:
+                    self._recovered()
+                self._bio_queue.start_consuming(self._on_message, can_accept=self.can_accept)
         finally:
-            self._stopping = True
-            while self._control_thread.is_alive():
-                self._control_input.stop_consuming()
-                self._control_thread.join(timeout=STOP_POLL_SECONDS)
+            self.stop()
+            self._control_thread.join()
+            if self._sender_thread.ident is not None:
+                self._sender_thread.join()
+            if self._bio_queue is not None:
+                self._bio_queue.close()
+        if self._error:
+            raise self._error
+
+    def can_accept(self):
+        with self._lock:
+            return not self._stopping.is_set() and self._outbox.pending_bytes < self._max_pending_bytes
+
+    @staticmethod
+    def _stop_consumer(queue):
+        if queue is not None:
+            try:
+                queue.stop_consuming()
+            except Exception:
+                logging.exception("No se pudo detener un consumidor")
 
     def stop(self):
-        self._stopping = True
-        self._bio_queue.stop_consuming()
+        self._stopping.set()
+        self._wake.set()
+        self._stop_consumer(self._bio_queue)
+        self._stop_consumer(self._control_input)
 
     def close(self):
-        self._image_queue.close()
+        self.stop()
+
+    def _fail(self, error):
+        self._error = error
+        logging.error("%s detenido para recuperar: %s", self._origin, error)
+        self.stop()
 
     def _consume_control(self):
         try:
-            if not self._stopping:
+            self._control_input = self._open_control_input()
+            self._control_input.run_in_consumer_thread(self._control_ready.set)
+            if not self._stopping.is_set():
                 self._control_input.start_consuming(self._on_control_message)
-        except Exception:
-            logging.exception("Se corto el control de %s", self._origin)
-            self.stop()
+        except Exception as error:
+            self._fail(error)
+        finally:
+            self._control_ready.set()
+            if self._control_input is not None:
+                self._control_input.close()
 
     def _on_control_message(self, message, ack, nack):
-        try:
-            msg_type, value = internal.decode(message)
-        except external.ProtocolError as e:
-            logging.error("Mensaje de control invalido descartado: %s", e)
-            ack()
-            return
-        if msg_type in (internal.MsgType.EOF, internal.MsgType.LATE_EOF):
-            self._bio_queue.run_in_consumer_thread(lambda: self._on_upstream(msg_type, value))
-        ack()
+        self._receive(message, ack, control=True)
 
     def _on_message(self, message, ack, nack):
+        self._receive(message, ack, control=False)
+
+    def _receive(self, message, ack, *, control):
         try:
-            msg_type, value = internal.decode(message)
-            if "gateway_id" not in value:
-                raise external.ProtocolError("El mensaje necesita gateway_id")
-        except external.ProtocolError as e:
-            logging.error("Mensaje invalido descartado: %s", e)
+            kind, value = internal.decode(message)
+            q2.envelope(value)
+            if control:
+                if kind != internal.MsgType.CLIENT_DONE or value.get("msg_id") != f"gateway_{value['gateway_id']}:done":
+                    raise external.ProtocolError("Control del filtro invalido")
+            elif kind == internal.MsgType.BIOS:
+                q2.bio_index(value.get("msg_id"))
+            elif kind in (internal.MsgType.EOF, internal.MsgType.LATE_EOF):
+                q2.source(value, kind == internal.MsgType.EOF)
+            else:
+                raise external.ProtocolError("Entrada del filtro invalida")
+        except external.ProtocolError as error:
+            logging.error("Mensaje del filtro descartado: %s", error)
             ack()
             return
-        if msg_type == internal.MsgType.BIOS:
-            self._process_bios(value["client_id"], value["gateway_id"], value["bios"])
-        elif msg_type in (internal.MsgType.EOF, internal.MsgType.LATE_EOF):
-            self._control_output.send(message)
-        self._processed_messages += 1
-        self._forget_finished_clients()
-        ack()
-
-    def _process_bios(self, client_id, gateway_id, bios):
-        rows = (
-            articles.encode_row(internal.ImageRequest(bio.name, bio.url, bio.image_url))
-            for bio in bios if is_biography(bio.sections)
-        )
-        sent = 0
-        for chunk in chunk_rows(rows, self._max_rows, self._max_bytes):
-            sent += self._publish_images(client_id, gateway_id, chunk)
-        if client_id in self._finished:
-            self._image_queue.send(internal.encode_late_eof(client_id, gateway_id, self._origin, 1, sent))
-        else:
-            self._processed[client_id] = self._processed.get(client_id, 0) + 1
-            self._sent[client_id] = self._sent.get(client_id, 0) + sent
-        logging.info("Cliente %s: %s bios procesadas, %s mensajes de imagenes", client_id, len(bios), sent)
-
-    def _publish_images(self, client_id, gateway_id, rows):
-        message = internal.encode_serialized_rows(internal.MsgType.IMAGES, client_id, gateway_id, rows)
-        if len(message) <= self._max_bytes:
-            self._image_queue.send(message)
-            return 1
-        if len(rows) == 1:
-            logging.warning("Cliente %s: pedido de imagen demasiado grande descartado", client_id)
-            return 0
-        middle = len(rows) // 2
-        return (self._publish_images(client_id, gateway_id, rows[:middle])
-                + self._publish_images(client_id, gateway_id, rows[middle:]))
-
-    def _on_upstream(self, msg_type, value):
         client_id = value["client_id"]
+        key = ("control" if control else "data", value["msg_id"])
+        signature = hashlib.sha256(message).hexdigest()
+        try:
+            with self._lock:
+                if self._stopping.is_set():
+                    return
+                if self._duplicate(client_id, value["gateway_id"], key, signature):
+                    ack()
+                    return
+            if control:
+                record = dict(type="CLIENT_DONE", gateway_id=value["gateway_id"], input_id=value["msg_id"])
+            else:
+                record = self._prepare(kind, value, key, signature)
+            with self._lock:
+                if self._stopping.is_set():
+                    return
+                if not self._duplicate(client_id, value["gateway_id"], key, signature):
+                    self._commit(client_id, record)
+                ack()
+                self._wake.set()
+        except Exception as error:
+            self._fail(error)
+            raise
+
+    def _duplicate(self, client_id, gateway_id, key, signature):
         if client_id in self._finished:
-            return
-        if msg_type == internal.MsgType.EOF:
-            self._classifiers.add_eof(value)
+            return True
+        state = self._clients.get(client_id)
+        if state is None:
+            return False
+        if state.gateway_id != gateway_id:
+            raise ValueError("Cambio el gateway del cliente")
+        if state.closing:
+            return True
+        previous = state.seen.get(key)
+        if previous is not None and previous != signature:
+            raise ValueError("Cambio el contenido de la entrada del filtro")
+        return previous is not None
+
+    @staticmethod
+    def _output(destination, body):
+        return dict(destination=destination, msg_id=external.deserialize(body)["msg_id"], body=body.decode("utf-8"))
+
+    def _prepare(self, kind, value, key, signature):
+        route = f"{self._results_prefix}.{value['gateway_id']}"
+        if kind == internal.MsgType.BIOS:
+            outputs = self._prepare_bios(value)
         else:
-            self._classifiers.add_late_eof(value)
-        if self._classifiers.is_complete(client_id):
-            self._finish_client(client_id, value["gateway_id"])
+            body = internal.encode_q2_source_control(kind, value)
+            if len(body) > external.MAX_VALUE_SIZE:
+                raise ValueError("Control Q2 excede el limite de protocolo")
+            outputs = [self._output(route, body)]
+        return dict(type="INPUT_COMMITTED", input=list(key), input_sha256=signature,
+                    gateway_id=value["gateway_id"], state=dict(config=self._config), outputs=outputs)
 
-    def _finish_client(self, client_id, gateway_id):
-        self._image_queue.send(internal.encode_eof(
-            client_id, gateway_id, self._origin, self._processed.get(client_id, 0),
-            self._classifiers.total_sent(client_id), self._sent.get(client_id, 0),
-        ))
-        self._processed.pop(client_id, None)
-        self._sent.pop(client_id, None)
-        self._classifiers.forget(client_id)
-        self._finished[client_id] = self._processed_messages
+    def _prepare_bios(self, value):
+        selected = [internal.ImageRequest(b.name, b.url, b.image_url) for b in value["bios"] if is_biography(b.sections)]
+        bio_id, client_id, gateway_id = value["msg_id"], value["client_id"], value["gateway_id"]
+        outputs, chunk, ids = [], [], []
 
-    def _forget_finished_clients(self):
-        for client_id, finished_at in list(self._finished.items()):
-            if self._processed_messages - finished_at >= self._in_flight_messages:
-                del self._finished[client_id]
+        def encode(rows, job_ids):
+            return internal.encode_images(client_id, gateway_id, rows, f"{bio_id}:p{len(outputs)}",
+                                          bio_id=bio_id, job_ids=job_ids)
+
+        for position, row in enumerate(selected):
+            job_id = f"{bio_id}:i{position}"
+            if chunk and (len(chunk) >= self._max_rows or len(encode(chunk + [row], ids + [job_id])) > self._max_bytes):
+                outputs.append(self._output(self._images_queue, encode(chunk, ids)))
+                chunk, ids = [], []
+            chunk.append(row)
+            ids.append(job_id)
+            if len(encode(chunk, ids)) > self._max_bytes:
+                raise ValueError("Un trabajo Q2 no cabe en MAX_BATCH_BYTES")
+        if chunk:
+            outputs.append(self._output(self._images_queue, encode(chunk, ids)))
+        manifest = internal.encode_q2_manifest(client_id, gateway_id, bio_id, len(selected))
+        if len(manifest) > self._max_bytes:
+            raise ValueError("Manifiesto Q2 excede MAX_BATCH_BYTES")
+        outputs.append(self._output(f"{self._results_prefix}.{gateway_id}", manifest))
+        return outputs
+
+    def _validate_record(self, client_id, record):
+        kind = record["type"]
+        if kind not in ("INPUT_COMMITTED", "OUTPUT_CONFIRMED", "CLIENT_DONE"):
+            raise ValueError("Registro del filtro desconocido")
+        state = self._clients.get(client_id)
+        if state and state.closing:
+            raise ValueError("Registro despues de CLIENT_DONE")
+        if kind == "INPUT_COMMITTED":
+            if record["state"]["config"] != self._config:
+                raise ValueError("Cambio la configuracion del filtro")
+            if self._duplicate(client_id, record["gateway_id"], tuple(record["input"]), record["input_sha256"]):
+                raise ValueError("Entrada repetida en journal")
+        elif kind == "OUTPUT_CONFIRMED":
+            if not self._outbox.contains((client_id, record["msg_id"], record["destination"])):
+                raise ValueError("Confirmacion sin salida")
+        elif state and state.gateway_id != record["gateway_id"]:
+            raise ValueError("Cambio el gateway del cliente")
+
+    def _commit(self, client_id, record):
+        self._validate_record(client_id, record)
+        self._log.append(client_id, record)
+        self._apply(client_id, record)
+
+    def _apply(self, client_id, record):
+        kind = record["type"]
+        if kind in ("INPUT_COMMITTED", "CLIENT_DONE"):
+            state = self._clients.setdefault(client_id, _ClientState(record["gateway_id"]))
+            if kind == "INPUT_COMMITTED":
+                state.seen[tuple(record["input"])] = record["input_sha256"]
+            else:
+                state.closing = True
+        self._outbox.apply(client_id, record)
+
+    def _finish_closing(self):
+        for client_id, state in list(self._clients.items()):
+            if state.closing and self._active != client_id:
+                self._log.finish(client_id)
+                del self._clients[client_id]
+                self._finished.add(client_id)
+
+    def _publisher(self, destination):
+        if destination == self._images_queue:
+            return self._image_queue
+        prefix, _, gateway = destination.rpartition(".")
+        if prefix != self._results_prefix or not gateway.isdigit():
+            raise ValueError("Destino del filtro invalido")
+        gateway = int(gateway)
+        if gateway not in self._results_queues:
+            self._results_queues[gateway] = self._open_results_queue(gateway)
+        return self._results_queues[gateway]
+
+    def _send_one(self):
+        with self._lock:
+            self._finish_closing()
+            item = self._outbox.peek()
+            if item is None:
+                return False
+            self._active = item.client_id
+        try:
+            publisher = self._publisher(item.destination)
+            with self._lock:
+                if not self._outbox.contains(item.key) or self._stopping.is_set():
+                    return True
+            try:
+                publisher.send(item.body)
+            except Exception as error:
+                logging.warning("Salida del filtro pendiente: %s", error)
+                self._wake.wait(self._retry_seconds)
+                return True
+            with self._lock:
+                if self._outbox.contains(item.key) and not self._stopping.is_set():
+                    self._outbox.confirm(item.client_id, item.message_id, item.destination)
+            return True
+        finally:
+            with self._lock:
+                self._active = None
+
+    def _send_outputs(self):
+        try:
+            while not self._stopping.is_set():
+                self._wake.clear()
+                if not self._send_one():
+                    self._wake.wait(0.2)
+            if self._error is None:
+                with self._lock:
+                    self._finish_closing()
+        except Exception as error:
+            self._fail(error)
+        finally:
+            for publisher in [self._image_queue, *self._results_queues.values()]:
+                publisher.close()

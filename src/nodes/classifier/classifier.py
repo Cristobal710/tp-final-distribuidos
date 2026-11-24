@@ -1,5 +1,8 @@
 import logging
 import threading
+from dataclasses import dataclass, field
+
+from common.publisher.output_queue import OutputQueue
 
 from common.protocol import external, internal
 
@@ -47,148 +50,284 @@ def classify(article_list):
     return texts, bios, q1_results
 
 
-# Clasifica los batches de los clientes con un hilo de datos y coordina los EOF con los demas clasificadores en un hilo de control.
+@dataclass
+class _ClientState:
+    gateway_id: int
+    seen: set = field(default_factory=set)
+    batches: set = field(default_factory=set)
+    sent: dict = field(default_factory=lambda: {TEXT: set(), BIO: set(), RESULTS: set()})
+    eof_prepared: bool = False
+    closing: bool = False
+
+
 class Classifier:
 
-    def __init__(self, classifier_id, classification_queue, control_input, control_output,
-                 text_queue, bio_queue, open_results_queue, in_flight_messages):
+    def __init__(self, classifier_id, open_classification_queue, open_control_input, control_outputs,
+                 text_queue, bio_queue, open_results_queue, recovery_log, *,
+                 max_pending_bytes=64 * 1024 * 1024, recovered=None, retry_seconds=1):
+        if max_pending_bytes < 1:
+            raise ValueError("max_pending_bytes debe ser positivo")
         self._classifier_id = classifier_id
         self._origin = f"classifier_{classifier_id}"
-        self._classification_queue = classification_queue
-        self._control_input = control_input
-        self._control_output = control_output
+        self._open_classification_queue = open_classification_queue
+        self._open_control_input = open_control_input
+        self._classification_queue = None
+        self._control_input = None
+        self._control_outputs = control_outputs
         self._text_queue = text_queue
         self._bio_queue = bio_queue
         self._open_results_queue = open_results_queue
-        self._in_flight_messages = in_flight_messages
         self._results_queues = {}
-        self._processed = {}
-        self._sent = {}
-        self._finished = {}
-        self._processed_messages = 0
-        self._control_thread = threading.Thread(target=self._consume_control)
-        self._stopping = False
+        self._log = recovery_log
+        self._outbox = OutputQueue(recovery_log)
+        self._clients = {}
+        self._finished = set()
+        self._max_pending_bytes = max_pending_bytes
+        self._recovered = recovered
+        self._retry_seconds = retry_seconds
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
+        self._stopping = threading.Event()
+        self._deferred = {}
+        self._error = None
+        self._control_thread = threading.Thread(target=self._consume_control, name="classifier-control")
+        self._sender_thread = threading.Thread(target=self._send_outputs, name="classifier-outbox")
 
-    # Arranca el hilo de control y consume la cola de clasificacion hasta que se pida parar, y al final frena el hilo de control.
+    def recover(self):
+        with self._lock:
+            self._clients.clear()
+            self._finished.clear()
+            self._outbox = OutputQueue(self._log)
+            for client_id, record in self._log.recover():
+                if record is None:
+                    self._finished.add(client_id)
+                else:
+                    self._apply(client_id, record)
+            for client_id in list(self._clients):
+                self._finish_if_drained(client_id)
+        if self._recovered:
+            self._recovered()
+
     def run(self):
-        logging.info(f"Clasificador {self._classifier_id} consumiendo de clasificacion")
+        self.recover()
+        logging.info("Clasificador %s recuperado, consumiendo clasificacion", self._classifier_id)
+        self._sender_thread.start()
         self._control_thread.start()
         try:
-            if not self._stopping:
+            self._classification_queue = self._open_classification_queue()
+            if not self._stopping.is_set():
                 self._classification_queue.start_consuming(self._on_message)
         finally:
-            self._stopping = True
+            self.stop()
             while self._control_thread.is_alive():
-                self._control_input.stop_consuming()
+                self._stop_consumer(self._control_input)
                 self._control_thread.join(timeout=STOP_POLL_SECONDS)
-        logging.info(f"Clasificador {self._classifier_id} detenido")
+            self._sender_thread.join()
+            if self._classification_queue is not None:
+                self._classification_queue.close()
+        if self._error:
+            raise self._error
 
-    # Pide cortar el consumo de clasificacion, desde el handler de SIGTERM.
     def stop(self):
-        self._stopping = True
-        self._classification_queue.stop_consuming()
+        self._stopping.set()
+        self._wake.set()
+        self._stop_consumer(self._classification_queue)
 
-    # Cierra las colas de resultados que abrio.
+    @staticmethod
+    def _stop_consumer(queue):
+        if queue is not None:
+            try:
+                queue.stop_consuming()
+            except Exception:
+                logging.exception("No se pudo detener un consumidor desconectado")
+
     def close(self):
-        for results_queue in self._results_queues.values():
-            results_queue.close()
-        self._results_queues.clear()
+        self.stop()
 
-    # Consume los EOF que avisan los clasificadores y, si se corta por un error, frena todo el clasificador.
+    def _fail(self, error):
+        logging.error("Clasificador detenido para recuperar: %s", error)
+        self._error = error
+        self.stop()
+
     def _consume_control(self):
         try:
-            if not self._stopping:
+            self._control_input = self._open_control_input()
+            if not self._stopping.is_set():
                 self._control_input.start_consuming(self._on_control_message)
-        except Exception as e:
-            logging.error(f"Se cortó el consumo de control: {e}")
-            self.stop()
+        except Exception as error:
+            self._fail(error)
+        finally:
+            if self._control_input is not None:
+                self._control_input.close()
 
-    # En el hilo de control: al llegar un EOF le pide al hilo de datos que termine ese cliente.
     def _on_control_message(self, message, ack, nack):
-        try:
-            msg_type, value = internal.decode(message)
-        except external.ProtocolError as e:
-            logging.error(f"Mensaje de control inválido descartado: {e}")
-            ack()
-            return
-        if msg_type == internal.MsgType.EOF:
-            self._classification_queue.run_in_consumer_thread(lambda: self._finish_client(value))
-        ack()
+        self._receive("control", message, ack, nack)
 
-    # En el hilo de datos: clasifica cada batch y reenvia el EOF del gateway a todos los clasificadores.
     def _on_message(self, message, ack, nack):
+        self._receive("data", message, ack, nack)
+
+    def _receive(self, source, message, ack, nack):
         try:
-            msg_type, value = internal.decode(message)
-        except external.ProtocolError as e:
-            logging.error(f"Mensaje inválido descartado: {e}")
+            kind, value = internal.decode(message)
+            allowed = ((internal.MsgType.EOF, internal.MsgType.CLIENT_DONE) if source == "control"
+                       else (internal.MsgType.ARTICLES, internal.MsgType.EOF))
+            if kind not in allowed or not value.get("msg_id"):
+                raise external.ProtocolError("La entrada del clasificador requiere tipo valido y msg_id")
+        except external.ProtocolError as error:
+            logging.error("Mensaje invalido descartado: %s", error)
             ack()
             return
-        if msg_type == internal.MsgType.ARTICLES:
-            self._process_articles(value["client_id"], value["gateway_id"], value["articles"])
-        elif msg_type == internal.MsgType.EOF:
-            self._control_output.send(message)
-            logging.info(f"Cliente {value['client_id']}: EOF de {value['origin']} reenviado a los clasificadores")
-        self._processed_messages += 1
-        self._forget_finished_clients()
-        ack()
+        try:
+            with self._lock:
+                if self._stopping.is_set():
+                    return
+                client_id = value["client_id"]
+                state = self._clients.get(client_id)
+                key = (source, value["msg_id"])
+                if (client_id in self._finished or state and (state.closing or key in state.seen)):
+                    ack()
+                    return
+                if (self._outbox.pending_bytes >= self._max_pending_bytes
+                        and kind != internal.MsgType.CLIENT_DONE):
+                    self._deferred[source] = (message, ack, nack)
+                    return
+                record = self._prepare(source, kind, value, message)
+                self._log.append(client_id, record)
+                self._apply(client_id, record)
+                logging.info("Cliente %s: entrada %s/%s comprometida", client_id, source, value["msg_id"])
+                ack()
+                self._finish_if_drained(client_id)
+                self._wake.set()
+        except Exception as error:
+            self._fail(error)
+            raise
 
-    # Publica las filas de un batch en cada cola y lo cuenta, o manda un LATE_EOF si el cliente ya habia terminado.
-    def _process_articles(self, client_id, gateway_id, article_list):
-        texts, bios, q1_results = classify(article_list)
-        sent = {TEXT: 0, BIO: 0, RESULTS: 0}
-        if texts:
-            self._text_queue.send(internal.encode_texts(client_id, gateway_id, texts))
-            sent[TEXT] = 1
-        if bios:
-            self._bio_queue.send(internal.encode_bios(client_id, gateway_id, bios))
-            sent[BIO] = 1
-        if q1_results:
-            self._results_queue(gateway_id).send(internal.encode_results(client_id, gateway_id, Q1, q1_results))
-            sent[RESULTS] = 1
-        logging.info(
-            f"Cliente {client_id}: {len(article_list)} artículos -> "
-            f"{len(texts)} texto, {len(bios)} bio, {len(q1_results)} Q1"
-        )
-        if client_id in self._finished:
-            self._send_eofs(
-                gateway_id, sent,
-                lambda count, query=None: internal.encode_late_eof(client_id, gateway_id, self._origin, 1, count, query),
-            )
-            logging.info(f"Cliente {client_id}: batch tardío, LATE_EOF enviado")
+    @staticmethod
+    def _output(destination, message):
+        value = external.deserialize(message)
+        return {"destination": destination, "msg_id": value["msg_id"], "body": message.decode("utf-8")}
+
+    def _prepare(self, source, kind, value, message):
+        client_id, gateway_id, msg_id = value["client_id"], value["gateway_id"], value["msg_id"]
+        state = self._clients.get(client_id) or _ClientState(gateway_id)
+        if state.gateway_id != gateway_id:
+            raise ValueError("Cambio el gateway del cliente")
+        delta, outputs = {}, []
+        if kind == internal.MsgType.ARTICLES:
+            texts, bios, results = classify(value["articles"])
+            sent = {TEXT: [], BIO: [], RESULTS: []}
+            for destination, rows, suffix, encode in (
+                    (TEXT, texts, "t", internal.encode_texts),
+                    (BIO, bios, "b", internal.encode_bios),
+                    (RESULTS, results, "q1", lambda c, g, r, m: internal.encode_results(c, g, Q1, r, m))):
+                if rows:
+                    output_id = f"{msg_id}:{suffix}"
+                    route = f"{RESULTS}.{gateway_id}" if destination == RESULTS else destination
+                    outputs.append(self._output(route, encode(client_id, gateway_id, rows, output_id)))
+                    sent[destination].append(output_id)
+            delta = {"batch_id": msg_id, "sent": sent}
+            if state.eof_prepared:
+                outputs.extend(self._eofs(client_id, gateway_id, [msg_id], sent, late=msg_id))
+        elif kind == internal.MsgType.EOF and source == "data":
+            outputs = [self._output(route, message) for route in self._control_outputs]
+        elif kind == internal.MsgType.EOF:
+            if not state.eof_prepared:
+                outputs = self._eofs(client_id, gateway_id, sorted(state.batches),
+                                     {k: sorted(v) for k, v in state.sent.items()}, total=value["sent"])
+                delta = {"eof_prepared": True}
+        elif kind == internal.MsgType.CLIENT_DONE:
+            delta = {"closing": True}
+        return {"type": "INPUT_COMMITTED", "input": [source, msg_id], "gateway_id": gateway_id,
+                "state": delta, "outputs": outputs}
+
+    def _eofs(self, client_id, gateway_id, processed_ids, sent_ids, *, total=None, late=None):
+        outputs = []
+        for destination in (TEXT, BIO, RESULTS):
+            query = Q1 if destination == RESULTS else None
+            route = f"{RESULTS}.{gateway_id}" if destination == RESULTS else destination
+            suffix = "q1" if destination == RESULTS else destination
+            msg_id = f"{self._origin}:late:{late}:{suffix}" if late else f"{self._origin}:eof:{suffix}"
+            extra = dict(msg_id=msg_id, processed_ids=processed_ids, sent_ids=sent_ids[destination])
+            if late:
+                message = internal.encode_late_eof(client_id, gateway_id, self._origin, len(processed_ids),
+                                                   len(sent_ids[destination]), query, **extra)
+            else:
+                message = internal.encode_eof(client_id, gateway_id, self._origin, len(processed_ids), total,
+                                              len(sent_ids[destination]), query, **extra)
+            outputs.append(self._output(route, message))
+        return outputs
+
+    def _apply(self, client_id, record):
+        if record["type"] == "INPUT_COMMITTED":
+            state = self._clients.setdefault(client_id, _ClientState(record["gateway_id"]))
+            state.seen.add(tuple(record["input"]))
+            delta = record["state"]
+            if "batch_id" in delta:
+                state.batches.add(delta["batch_id"])
+                for destination, ids in delta["sent"].items():
+                    state.sent[destination].update(ids)
+            state.eof_prepared |= delta.get("eof_prepared", False)
+            state.closing |= delta.get("closing", False)
+        elif record["type"] != "OUTPUT_CONFIRMED":
+            raise ValueError("Registro desconocido del clasificador")
+        self._outbox.apply(client_id, record)
+
+    def _finish_if_drained(self, client_id):
+        state = self._clients.get(client_id)
+        if state and state.closing and not self._outbox.has_pending(client_id):
+            self._log.finish(client_id)
+            del self._clients[client_id]
+            self._finished.add(client_id)
+
+    def _resume_inputs(self):
+        if self._outbox.pending_bytes >= self._max_pending_bytes:
             return
-        self._processed[client_id] = self._processed.get(client_id, 0) + 1
-        client_sent = self._sent.setdefault(client_id, {TEXT: 0, BIO: 0, RESULTS: 0})
-        for destination, count in sent.items():
-            client_sent[destination] += count
+        deferred, self._deferred = self._deferred, {}
+        for source, args in deferred.items():
+            queue = self._control_input if source == "control" else self._classification_queue
+            queue.run_in_consumer_thread(lambda s=source, a=args: self._receive(s, *a))
 
-    # Manda el EOF propio de un cliente a cada destino con lo que proceso y le mando, y lo marca como terminado.
-    def _finish_client(self, eof):
-        client_id, gateway_id, total = eof["client_id"], eof["gateway_id"], eof["sent"]
-        processed = self._processed.pop(client_id, 0)
-        sent = self._sent.pop(client_id, {TEXT: 0, BIO: 0, RESULTS: 0})
-        self._send_eofs(
-            gateway_id, sent,
-            lambda count, query=None: internal.encode_eof(
-                client_id, gateway_id, self._origin, processed, total, count, query
-            ),
-        )
-        self._finished[client_id] = self._processed_messages
-        logging.info(f"Cliente {client_id}: EOF enviado ({processed} de {total} batches procesados acá)")
-
-    # Manda un aviso de fin a texto, bio y resultados, armado con lo que se le mando a cada uno.
-    def _send_eofs(self, gateway_id, sent, encode):
-        self._text_queue.send(encode(sent[TEXT]))
-        self._bio_queue.send(encode(sent[BIO]))
-        self._results_queue(gateway_id).send(encode(sent[RESULTS], Q1))
-
-    # Olvida los clientes terminados que ya no pueden tener batches en vuelo.
-    def _forget_finished_clients(self):
-        for client_id, finished_at in list(self._finished.items()):
-            if self._processed_messages - finished_at >= self._in_flight_messages:
-                del self._finished[client_id]
-
-    # Devuelve la cola de resultados del gateway, abriendola la primera vez.
-    def _results_queue(self, gateway_id):
+    def _publisher(self, destination):
+        if destination == TEXT:
+            return self._text_queue
+        if destination == BIO:
+            return self._bio_queue
+        if destination in self._control_outputs:
+            return self._control_outputs[destination]
+        prefix, _, gateway_id = destination.partition(".")
+        if prefix != RESULTS or not gateway_id.isdigit():
+            raise ValueError(f"Destino desconocido: {destination}")
+        gateway_id = int(gateway_id)
         if gateway_id not in self._results_queues:
             self._results_queues[gateway_id] = self._open_results_queue(gateway_id)
         return self._results_queues[gateway_id]
+
+    def _send_outputs(self):
+        try:
+            while not self._stopping.is_set():
+                with self._lock:
+                    item = self._outbox.peek()
+                    self._wake.clear()
+                if item is None:
+                    self._wake.wait(STOP_POLL_SECONDS)
+                    continue
+                publisher = self._publisher(item.destination)
+                try:
+                    publisher.send(item.body)
+                except Exception as error:
+                    logging.warning("Salida %s pendiente; se reintentara: %s", item.message_id, error)
+                    self._stopping.wait(self._retry_seconds)
+                    continue
+                with self._lock:
+                    self._outbox.confirm(item.client_id, item.message_id, item.destination)
+                    self._finish_if_drained(item.client_id)
+                    self._resume_inputs()
+        except Exception as error:
+            self._fail(error)
+        finally:
+            for publisher in [self._text_queue, self._bio_queue, *self._control_outputs.values(),
+                              *self._results_queues.values()]:
+                try:
+                    publisher.close()
+                except Exception:
+                    logging.exception("No se pudo cerrar un publicador")

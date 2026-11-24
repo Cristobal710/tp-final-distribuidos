@@ -33,7 +33,7 @@ class GenerateComposeTest(unittest.TestCase):
         self.assertIn("classifier_2", services_of(compose))
         self.assertNotIn("classifier_3", services_of(compose))
         self.assertEqual(amounts_of(compose, "CLASSIFIER_AMOUNT"), {"3"})
-        self.assertEqual(compose.count("CLASSIFIER_AMOUNT: 3"), 3 + 2 + 2 + 1)
+        self.assertEqual(compose.count("CLASSIFIER_AMOUNT: 3"), 3 + 2 + 1)
         self.assertIn("CLASSIFIER_ID: 2", compose)
 
     def test_every_count_reaches_all_the_services_that_use_it(self):
@@ -54,6 +54,12 @@ class GenerateComposeTest(unittest.TestCase):
         self.assertEqual(compose.count("DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}"), 3)
         self.assertEqual(compose.count("IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}"), 3)
         self.assertNotIn("IMAGE_CACHE_MAX_BYTES", compose)
+
+    def test_each_classifier_has_its_own_persistent_directory(self):
+        compose = render(BASE | {"CLASSIFIER_AMOUNT": 3})
+        for replica in range(3):
+            self.assertIn(f"./.state/classifier_{replica}:/data", compose)
+        self.assertEqual(compose.count("      DATA_DIR: /data"), 7)
 
     def test_monitors_watch_every_node_and_can_restart_them(self):
         compose = render(BASE | {"MONITOR_AMOUNT": 3, "TOP20_AMOUNT": 2})

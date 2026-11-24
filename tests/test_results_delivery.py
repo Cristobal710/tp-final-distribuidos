@@ -11,6 +11,7 @@ from common.protocol import external, internal
 from receiver import ResultReceiver
 from results import Results
 from server import Server
+from tests.q2_fakes import source_control
 
 
 class ResultsDeliveryTest(unittest.TestCase):
@@ -31,22 +32,37 @@ class ResultsDeliveryTest(unittest.TestCase):
         ack.assert_called_once_with()
 
     def eof(self, query, origin, processed=0, total=0, sent=0):
-        self.deliver(internal.encode_eof("client", 0, origin, processed, total, sent, query))
+        extra = {}
+        if query == 1:
+            if origin.isdigit():
+                origin = f"classifier_{origin}"
+            extra = dict(msg_id=f"{origin}:eof:q1", processed_ids=[f"b{i}" for i in range(processed)],
+                         sent_ids=[f"b{i}:q1" for i in range(sent)])
+        if query == 2:
+            origin_id = int(origin.rsplit("_", 1)[-1])
+            bios = [f"b{i}:b" for i in range(sent)]
+            self.deliver(source_control("client", origin=origin_id, processed=tuple(f"b{i}" for i in range(processed)),
+                                        bios=bios, total=total))
+            for bio_id in bios:
+                self.deliver(internal.encode_q2_manifest("client", 0, bio_id, 1))
+        else:
+            self.deliver(internal.encode_eof("client", 0, origin, processed, total, sent, query, **extra))
 
     def test_five_queries_return_images_and_wait_for_late_shard(self):
         self.receiver.start()
         try:
             self.results.finish_input("client")
-            self.deliver(internal.encode_results("client", 0, 1, [["old", 123]]))
+            self.deliver(internal.encode_results("client", 0, 1, [["old", 123]], "b0:q1"))
             self.eof(1, "classifier_0", 1, 2, 1)
             self.eof(1, "classifier_1", 0, 2, 0)
             self.assertNotIn(1, self.session.finished_queries)
-            self.deliver(internal.encode_results("client", 0, 1, [["late", 456]]))
-            self.deliver(internal.encode_late_eof("client", 0, "classifier_1", 1, 1, 1))
+            self.deliver(internal.encode_results("client", 0, 1, [["late", 456]], "b1:q1"))
+            self.deliver(internal.encode_late_eof("client", 0, "classifier_1", 1, 1, 1,
+                msg_id="classifier_1:late:b1:q1", processed_ids=["b1"], sent_ids=["b1:q1"]))
             image = bytes([0, 1, 127, 128, 255])
-            self.deliver(internal.encode_results("client", 0, 2, [["Biographie", "bio", list(image)]]))
-            self.eof(2, "image_0", 1, 1, 1)
-            self.eof(2, "image_1", 0, 1, 0)
+            self.deliver(internal.encode_q2_outcome("client", 0, "b0:b:i0", "success", [["Biographie", "bio", list(image)]]))
+            self.eof(2, "classifier_0", 2, 2, 1)
+            self.eof(2, "classifier_1", 0, 2, 0)
             self.deliver(internal.encode_results("client", 0, 3, [["shared"]]))
             self.eof(3, "join", 1, 1, 1)
             self.deliver(internal.encode_results("client", 0, 4, [["shared", 10]]))
@@ -102,19 +118,19 @@ class ResultsDeliveryTest(unittest.TestCase):
         self.failed.assert_not_called()
         self.assertEqual(self.receiver.rows, {1: 1, 2: 0, 3: 0, 4: 0, 5: 0})
 
-    def test_the_same_id_in_another_query_or_without_id_is_not_a_repeat(self):
+    def test_query_ids_are_scoped_and_duplicate_urls_remain_distinct_jobs(self):
         self.receiver.start()
         try:
             self.results.finish_input("client")
             self.deliver(internal.encode_results("client", 0, 3, [["shared"]], "x"))
             self.deliver(internal.encode_results("client", 0, 4, [["shared", 2]], "x"))
-            self.deliver(internal.encode_results("client", 0, 1, [["a", 1]]))
-            self.deliver(internal.encode_results("client", 0, 1, [["a", 1]]))
-            self.eof(1, "classifier_0", 2, 2, 2)
-            self.eof(1, "classifier_1", 0, 2, 0)
+            for i in range(2):
+                self.deliver(internal.encode_q2_outcome("client", 0, f"b{i}:b:i0", "success", [["a", "url", [1]]]))
+            self.eof(2, "image_0", 2, 2, 2)
+            self.eof(2, "image_1", 0, 2, 0)
             self.eof(3, "join", 1, 1, 1)
             self.eof(4, "top", 1, 1, 1)
-            for query, origins in ((2, 2), (5, 2)):
+            for query, origins in ((1, 2), (5, 2)):
                 for origin in range(origins):
                     self.eof(query, str(origin))
             self.assertTrue(self.session.done.is_set())
@@ -122,7 +138,7 @@ class ResultsDeliveryTest(unittest.TestCase):
             self.gateway.close()
         self.receiver.wait(2)
         self.failed.assert_not_called()
-        self.assertEqual(self.receiver.rows, {1: 2, 2: 0, 3: 1, 4: 1, 5: 0})
+        self.assertEqual(self.receiver.rows, {1: 0, 2: 2, 3: 1, 4: 1, 5: 0})
 
     def test_unknown_session_is_not_delivered_to_another_client(self):
         self.deliver(internal.encode_results("other", 0, 1, [["wrong", 123]]))
@@ -189,8 +205,10 @@ class GatewayReturnPathTest(unittest.TestCase):
                     published.append((kind, value))
                     if kind == internal.MsgType.EOF:
                         for query in range(1, 6):
-                            results._on_message(internal.encode_eof(
-                                value["client_id"], 0, "origin", 0, 0, 0, query), lambda: None, lambda: None)
+                            extra = dict(msg_id="classifier_0:eof:q1", processed_ids=[], sent_ids=[]) if query == 1 else {}
+                            body = (source_control(value["client_id"], processed=(), bios=(), total=0) if query == 2
+                                    else internal.encode_eof(value["client_id"], 0, "classifier_0", 0, 0, 0, query, **extra))
+                            results._on_message(body, lambda: None, lambda: None)
 
                 publisher.send.side_effect = publish
                 server = Server("unused", 0, 0, lambda: publisher, results)

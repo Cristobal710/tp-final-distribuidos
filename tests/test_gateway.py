@@ -138,7 +138,7 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(ids, [["b0", "b1"], ["b0", "b1", "b2"]])
         for queue in self.queues:
             eof = internal.decode(queue.messages[-1])[1]
-            self.assertNotIn("msg_id", eof)
+            self.assertEqual(eof["msg_id"], "gateway_7:eof")
             self.assertEqual(eof["total"], len(queue.messages) - 1)
 
     def test_drops_the_columns_it_does_not_need(self):

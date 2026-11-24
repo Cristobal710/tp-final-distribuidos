@@ -12,6 +12,8 @@ from pathlib import Path
 
 from tests.full_suite.monitor import require_running, run_client
 
+from tests.runtime_config import isolate_state, expected_consumers as consumer_counts, expected_controls
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -75,6 +77,7 @@ def execute(archive, artifacts, timeout=7200, target_bytes=2_000_000_000, images
         "RESULT_TIMEOUT_SECONDS": str(timeout), "DATASET_ROWS_PER_PATTERN": "0"})
     services["client_0"]["volumes"] = [f"{artifacts / 'dataset'}:/input:ro", f"{run_dir / 'actual'}:/output"]
     services["client_0"]["user"] = f"{os.getuid()}:{os.getgid()}"
+    isolate_state(services, run_dir)
     runtime = {"services": services, "networks": {"default": {}}}
     compose_path = run_dir / "compose.json"
     compose_path.write_text(json.dumps(runtime, indent=2))
@@ -83,10 +86,7 @@ def execute(archive, artifacts, timeout=7200, target_bytes=2_000_000_000, images
     try:
         started = True
         command(compose + ["up", "-d", *[name for name in services if name != "client_0"]], timeout=300)
-        expected_consumers = {"clasificacion": 2, "texto": 2, "bio": 2, "imagenes": 2, "resultados.0": 1,
-                              "join_q3.0": 1, "top20.0": 1}
-        expected_consumers.update({f"{prefix}.{i}": 1 for prefix in
-            ("palabras", "promedio", "comparacion", "promedio_final") for i in range(2)})
+        expected_consumers = consumer_counts(services)
         deadline = time.monotonic() + 180
         while True:
             queues = command(compose + ["exec", "-T", "rabbitmq", "rabbitmqctl", "-q", "list_queues", "name", "consumers"],
@@ -100,8 +100,7 @@ def execute(archive, artifacts, timeout=7200, target_bytes=2_000_000_000, images
                                capture=True, check=False, timeout=30)
             bound = Counter(line.strip() for line in bindings.stdout.splitlines())
             if (all(observed.get(name) == count for name, count in expected_consumers.items())
-                    and all(bound[exchange] == 2 for exchange in
-                            ("control_clasificador", "control_text_processor", "control_filter_biography", "control_image_downloader"))):
+                    and all(bound[exchange] == count for exchange, count in expected_controls(services).items())):
                 break
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Consumers or control bindings not ready: {observed}; {dict(bound)}")

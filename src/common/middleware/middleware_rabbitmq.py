@@ -11,6 +11,23 @@ PREFETCH_COUNT = 1
 EXCHANGE_TYPE = "direct"
 
 
+def declare_control_queues(host, exchange_name, replica_count):
+    if replica_count < 1:
+        raise ValueError("Se necesita al menos una replica de control")
+    connection = pika.BlockingConnection(pika.ConnectionParameters(
+        host=host, blocked_connection_timeout=30, socket_timeout=10, stack_timeout=30,
+    ))
+    try:
+        channel = connection.channel()
+        channel.exchange_declare(exchange=exchange_name, exchange_type=EXCHANGE_TYPE, durable=True)
+        for replica in range(replica_count):
+            name = f"{exchange_name}.{replica}"
+            channel.queue_declare(queue=name, durable=True, exclusive=False, auto_delete=False)
+            channel.queue_bind(exchange=exchange_name, queue=name, routing_key=name)
+    finally:
+        connection.close()
+
+
 # Cola de RabbitMQ con nombre fijo, durable y con mensajes persistentes, que varios consumidores pueden compartir.
 class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
 
@@ -20,6 +37,8 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
         self._channel = None
         self._consumer_tag = None
         self._publishing_confirmed = False
+        self._capacity_loop = False
+        self._stop_requested = False
 
         try:
             self._connection = pika.BlockingConnection(
@@ -41,8 +60,10 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
             ) from e
 
     # Escucha la cola y llama al callback con cada mensaje y sus funciones de ack y nack, hasta que se pida parar.
-    def start_consuming(self, on_message_callback):
+    def start_consuming(self, on_message_callback, *, can_accept=None):
         self._assert_connected()
+        if can_accept is not None:
+            return self._consume_with_capacity(on_message_callback, can_accept)
 
         if self._consumer_tag is not None:
             raise MessageMiddlewareMessageError(
@@ -76,9 +97,48 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
         finally:
             self._consumer_tag = None
 
+    def _consume_with_capacity(self, callback, can_accept):
+        if self._consumer_tag is not None or self._capacity_loop:
+            raise MessageMiddlewareMessageError("Ya hay un consumo activo")
+        self._capacity_loop = True
+        self._stop_requested = False
+
+        def pause():
+            if self._consumer_tag is not None:
+                tag, self._consumer_tag = self._consumer_tag, None
+                self._channel.basic_cancel(tag)
+
+        def delivery(channel, method, properties, body):
+            if self._stop_requested or not can_accept():
+                pause()
+                channel.basic_reject(delivery_tag=method.delivery_tag, requeue=True)
+                return
+
+            def ack():
+                if self._stop_requested or not can_accept():
+                    pause()
+                channel.basic_ack(delivery_tag=method.delivery_tag)
+
+            callback(body, ack, lambda: channel.basic_reject(delivery_tag=method.delivery_tag, requeue=True))
+
+        try:
+            while not self._stop_requested:
+                if can_accept():
+                    if self._consumer_tag is None:
+                        self._consumer_tag = self._channel.basic_consume(
+                            queue=self._queue_name, on_message_callback=delivery)
+                else:
+                    pause()
+                self._connection.process_data_events(time_limit=0.2)
+        finally:
+            try:
+                pause()
+            finally:
+                self._capacity_loop = False
+
     # Pide cortar el consumo de forma segura desde otro hilo o desde un handler de senal.
     def stop_consuming(self):
-        if self._consumer_tag is None:
+        if self._consumer_tag is None and not self._capacity_loop:
             return
 
         self._assert_connected()
@@ -96,6 +156,9 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
 
     # Corta el consumo desde el hilo que consume.
     def _stop_consuming_now(self):
+        if self._capacity_loop:
+            self._stop_requested = True
+            return
         if self._consumer_tag is not None:
             self._channel.stop_consuming(self._consumer_tag)
 
@@ -171,10 +234,10 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
 # Exchange direct de RabbitMQ que publica y consume con un conjunto fijo de routing keys.
 class MessageMiddlewareExchangeRabbitMQ(MessageMiddlewareExchange):
 
-    def __init__(self, host, exchange_name, routing_keys, heartbeat=60):
+    def __init__(self, host, exchange_name, routing_keys, heartbeat=60, *, queue_name=None):
         self._exchange_name = exchange_name
         self._routing_keys = list(routing_keys)
-        self._queue_name = None
+        self._queue_name = queue_name
         self._connection = None
         self._channel = None
         self._consumer_tag = None
@@ -208,9 +271,11 @@ class MessageMiddlewareExchangeRabbitMQ(MessageMiddlewareExchange):
                 f"Error inicializando el exchange '{exchange_name}' en '{host}': {e}"
             ) from e
 
-    # Crea una cola temporal unida al exchange con sus routing keys, la escucha y llama al callback con cada mensaje.
     def start_consuming(self, on_message_callback):
         self._assert_connected()
+
+        if not self._queue_name:
+            raise MessageMiddlewareMessageError("Consumir un exchange requiere queue_name estable")
 
         if self._consumer_tag is not None:
             raise MessageMiddlewareMessageError(
@@ -229,15 +294,13 @@ class MessageMiddlewareExchangeRabbitMQ(MessageMiddlewareExchange):
             on_message_callback(body, ack, nack)
 
         try:
-            if self._queue_name is None:
-                declaration = self._channel.queue_declare(queue="", exclusive=True)
-                self._queue_name = declaration.method.queue
-                for routing_key in self._routing_keys:
-                    self._channel.queue_bind(
-                        exchange=self._exchange_name,
-                        queue=self._queue_name,
-                        routing_key=routing_key,
-                    )
+            self._channel.queue_declare(
+                queue=self._queue_name, durable=True, exclusive=False, auto_delete=False,
+            )
+            for routing_key in self._routing_keys:
+                self._channel.queue_bind(
+                    exchange=self._exchange_name, queue=self._queue_name, routing_key=routing_key,
+                )
 
             self._consumer_tag = self._channel.basic_consume(
                 queue=self._queue_name, on_message_callback=_on_delivery
@@ -291,6 +354,7 @@ class MessageMiddlewareExchangeRabbitMQ(MessageMiddlewareExchange):
                     routing_key=routing_key,
                     body=message,
                     mandatory=True,
+                    properties=pika.BasicProperties(delivery_mode=pika.DeliveryMode.Persistent),
                 )
         except pika.exceptions.AMQPConnectionError as e:
             raise MessageMiddlewareDisconnectedError(
@@ -300,6 +364,10 @@ class MessageMiddlewareExchangeRabbitMQ(MessageMiddlewareExchange):
             raise MessageMiddlewareMessageError(
                 f"Error enviando un mensaje al exchange '{self._exchange_name}': {e}"
             ) from e
+
+    def run_in_consumer_thread(self, callback):
+        self._assert_connected()
+        self._connection.add_callback_threadsafe(callback)
 
     # Cierra la conexion con RabbitMQ.
     def close(self):

@@ -26,11 +26,15 @@ class ImageCache:
     def _path(self, url):
         return self._directory / (hashlib.sha256(url.encode("utf-8")).hexdigest() + ".img")
 
-    def get(self, url):
+    def get(self, url, *, max_bytes=None):
         try:
             with self._locked():
                 path = self._path(url)
-                data = path.read_bytes()
+                with path.open("rb") as file:
+                    data = file.read() if max_bytes is None else file.read(max_bytes + 1)
+                if max_bytes is not None and len(data) > max_bytes:
+                    from download import DownloadError
+                    raise DownloadError("Imagen en cache demasiado grande")
                 return data or None
         except FileNotFoundError:
             return None

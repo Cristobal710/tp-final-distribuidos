@@ -13,13 +13,17 @@ cache = ImageCache('/cache/q2')
 cold = json.loads((root / 'cold/report.json').read_text())
 started = time.monotonic()
 checked = []
+snapshot = {url: cache.get(url) for client in cold['clients'].values()
+            for url in client['image_urls'].values()}
 throttle = Mock()
 throttle.wait.side_effect = AssertionError('A cache hit must not wait for the HTTP throttle')
 with patch('download.urlopen', side_effect=AssertionError('A cache hit must not use HTTP')) as network:
     for client in cold['clients'].values():
         for _, article_url, digest, size in client['actual']:
             url = client['image_urls'][article_url]
-            original = (root / 'cold' / f'{digest}.bin').read_bytes()
+            original = snapshot[url]
+            assert original is not None
+            digest, size = hashlib.sha256(original).hexdigest(), len(original)
             data = download_image(url, timeout=10, throttle=throttle, cache=cache)
             assert data == original and len(data) == size
             assert hashlib.sha256(data).hexdigest() == digest

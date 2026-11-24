@@ -1,7 +1,10 @@
 import threading
+import tempfile
+import time
 import unittest
 
-from common.protocol import internal
+from common.protocol import internal, external
+from common.storage import JsonlRecoveryLog
 from common.protocol.articles import Article
 from classifier import Classifier
 
@@ -20,7 +23,8 @@ def article(i, language="fr", date_created=DATE_2005, date_modified=DATE_2023, i
 
 
 def gateway_eof(client_id, batches, gateway_id=0):
-    return internal.encode_eof(client_id, gateway_id, f"gateway_{gateway_id}", batches, batches, batches)
+    return internal.encode_eof(client_id, gateway_id, f"gateway_{gateway_id}", batches, batches, batches,
+                               msg_id=f"gateway_{gateway_id}:eof")
 
 
 def control(message):
@@ -46,6 +50,12 @@ class FakeControlInput:
     def stop_consuming(self):
         self.released.set()
 
+    def close(self):
+        self.stop_consuming()
+
+    def run_in_consumer_thread(self, callback):
+        callback()
+
     def deliver(self, message):
         self.callback(message, noop, noop)
 
@@ -60,6 +70,9 @@ class FakeControlOutput:
         self.sent.append(message)
         self.control_input.deliver(message)
 
+    def close(self):
+        pass
+
 
 class FakeClassificationQueue:
 
@@ -70,6 +83,7 @@ class FakeClassificationQueue:
         self.acks = 0
         self.nacks = 0
         self.stopped = False
+        self.drained = lambda: True
 
     def start_consuming(self, callback):
         self.control_input.ready.wait(timeout=5)
@@ -79,7 +93,17 @@ class FakeClassificationQueue:
                 self.control_input.deliver(event[1])
             else:
                 callback(event, self._ack, self._nack)
-        self._run_pending()
+        deadline = time.monotonic() + 5
+        while True:
+            self._run_pending()
+            if self.drained():
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError("Classifier did not drain")
+            time.sleep(0.001)
+
+    def close(self):
+        pass
 
     def stop_consuming(self):
         self.stopped = True
@@ -120,9 +144,26 @@ class FakeOutputQueue:
 class ClassifierTest(unittest.TestCase):
 
     def run_classifier(self, *events):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        counts = {}
+        identified = []
+        for event in events:
+            if isinstance(event, bytes):
+                try:
+                    value = external.deserialize(event)
+                except external.ProtocolError:
+                    value = {}
+                if value.get("type") == internal.MsgType.ARTICLES and "msg_id" not in value:
+                    client_id = value["client_id"]
+                    number = counts.get(client_id, 0)
+                    value["msg_id"] = f"b{number}"
+                    counts[client_id] = number + 1
+                    event = external.serialize(value)
+            identified.append(event)
         control_input = FakeControlInput()
         self.control_output = FakeControlOutput(control_input)
-        self.input = FakeClassificationQueue(events, control_input)
+        self.input = FakeClassificationQueue(identified, control_input)
         self.texts = FakeOutputQueue()
         self.bios = FakeOutputQueue()
         self.results = {}
@@ -131,8 +172,12 @@ class ClassifierTest(unittest.TestCase):
             self.results[gateway_id] = FakeOutputQueue()
             return self.results[gateway_id]
 
-        self.classifier = Classifier(3, self.input, control_input, self.control_output,
-                                     self.texts, self.bios, open_results_queue, 1)
+        self.classifier = Classifier(3, lambda: self.input, lambda: control_input, {"control.3": self.control_output},
+                                     self.texts, self.bios, open_results_queue, JsonlRecoveryLog(directory.name))
+        def drained():
+            with self.classifier._lock:
+                return self.classifier._outbox.peek() is None and not self.classifier._deferred
+        self.input.drained = drained
         with self.assertLogs(level="INFO") as logs:
             self.classifier.run()
         return "\n".join(logs.output)
@@ -275,8 +320,10 @@ class ClassifierTest(unittest.TestCase):
     def test_stop_stops_consuming(self):
         control_input = FakeControlInput()
         queue = FakeClassificationQueue([], control_input)
-        Classifier(0, queue, control_input, FakeControlOutput(control_input),
-                   FakeOutputQueue(), FakeOutputQueue(), FakeOutputQueue, 1).stop()
+        worker = Classifier(0, lambda: queue, lambda: control_input, {},
+                            FakeOutputQueue(), FakeOutputQueue(), FakeOutputQueue, None)
+        worker._classification_queue = queue
+        worker.stop()
         self.assertTrue(queue.stopped)
 
 

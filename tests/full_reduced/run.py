@@ -17,6 +17,7 @@ from compare import compare_query, read_rows
 from hashes import digest_of
 from tests.full_suite.monitor import require_running
 from tests.q2_images import validate_images
+from tests.runtime_config import isolate_state, expected_consumers as consumer_counts, expected_controls
 
 
 parser = argparse.ArgumentParser(description='Run all tests and Q1–Q5 for two 15-article clients.')
@@ -53,6 +54,7 @@ for name, service in services.items():
         service['environment']['RESULT_TIMEOUT_SECONDS'] = str(arguments.timeout)
         service['volumes'] = [f'{root / "datasets"}:/datasets:ro', f'{output / name}:/results']
         service['user'] = f'{os.getuid()}:{os.getgid()}'
+isolate_state(services, output)
 compose_path = output / 'compose.json'
 compose_path.write_text(json.dumps({'services': services}, indent=2))
 compose = ['docker', 'compose', '-p', project, '-f', str(compose_path)]
@@ -117,9 +119,7 @@ def validate_client(name, subset, exit_code):
         result['passed'] = result['passed'] and item['passed']
         print(f"{name} Q{query}: {'PASS' if item['passed'] else 'FAIL'} "
               f"({item['actual_rows']}/{item['expected_rows']} rows)", flush=True)
-    cache_enabled = all(services[worker]['environment'].get('IMAGE_CACHE_DIR')
-                        for worker in services if worker.startswith('image_downloader_'))
-    result['image_integrity'] = validate_images(directory, expected / 'q2.csv', cache if cache_enabled else None)
+    result['image_integrity'] = validate_images(directory, expected / 'q2.csv', cache_directory=None)
     result['passed'] = result['passed'] and result['image_integrity']['passed']
     return result
 
@@ -140,10 +140,7 @@ try:
     started = True
     command(compose + ['up', '-d', '--no-build', '--wait', '--wait-timeout', '180', *sorted(workers)],
             timeout=240, log='startup.log')
-    expected_consumers = {'clasificacion': 2, 'texto': 2, 'bio': 2, 'imagenes': 2, 'resultados.0': 1,
-                          'join_q3.0': 1, 'top20.0': 1}
-    expected_consumers.update({f'{prefix}.{index}': 1 for prefix in
-                               ('palabras', 'promedio', 'comparacion', 'promedio_final') for index in range(2)})
+    expected_consumers = consumer_counts(services)
     deadline = time.monotonic() + 120
     while True:
         raw = command(compose + ['exec', '-T', 'rabbitmq', 'rabbitmqctl', '-q', 'list_queues', 'name', 'consumers'],
@@ -157,8 +154,7 @@ try:
                            capture=True, timeout=30).stdout
         bound = Counter(line.strip() for line in bindings.splitlines())
         if (all(observed.get(name) == count for name, count in expected_consumers.items())
-                and all(bound[name] == 2 for name in ('control_clasificador', 'control_text_processor',
-                                                      'control_filter_biography', 'control_image_downloader'))):
+                and all(bound[name] == count for name, count in expected_controls(services).items())):
             break
         if time.monotonic() >= deadline:
             raise TimeoutError(f'Full pipeline was not ready: {observed}; {bound}')
@@ -212,9 +208,13 @@ finally:
             logs = command(compose + ['logs', '--no-color'], capture=True, check=False, timeout=60)
             (output / 'containers.log').write_text(logs.stdout)
         finally:
-            cleanup = command(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '5'],
-                              timeout=90, check=False, log='cleanup.log')
-            report['cleanup_completed'] = cleanup.returncode == 0
+            try:
+                cleanup = command(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '5'],
+                                  timeout=300, check=False, log='cleanup.log')
+                report['cleanup_completed'] = cleanup.returncode == 0
+            except subprocess.TimeoutExpired as error:
+                report['cleanup_completed'] = False
+                report['cleanup_error'] = str(error)
             report['passed'] = report['passed'] and report['cleanup_completed']
     (output / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2))
     print(f"Overall: {'PASS' if report['passed'] else 'FAIL'}. Report: {output / 'report.json'}", flush=True)

@@ -5,9 +5,10 @@ import sys
 
 from classifier import Classifier
 from common.heartbeat import HeartbeatServer
-from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ
-from common.middleware.middleware_rabbitmq import PREFETCH_COUNT
+from common.heartbeat.heartbeat_server import OK, RECOVERING
+from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ, declare_control_queues
 from common.publisher import ReconnectingPublisher
+from common.storage import JsonlRecoveryLog
 
 CLASSIFIER_ID = int(os.environ["CLASSIFIER_ID"])
 CLASSIFIER_AMOUNT = int(os.environ["CLASSIFIER_AMOUNT"])
@@ -30,41 +31,40 @@ def open_results_queue(gateway_id):
     return publisher_of(f"{RESULTS_QUEUE_PREFIX}.{gateway_id}")
 
 
-# Cierra cada conexion aunque falle alguna.
-def close_all(connections):
-    for connection in connections:
-        try:
-            connection.close()
-        except Exception as e:
-            logging.error(f"Error cerrando una conexión: {e}")
-
-
 # Levanta el clasificador con sus colas y el exchange de control y lo apaga limpio ante SIGTERM.
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("pika").setLevel(logging.WARNING)
-    HeartbeatServer(int(os.environ["HEARTBEAT_PORT"])).start()
-    classification_queue = MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, CLASSIFICATION_QUEUE)
-    control_input = MessageMiddlewareExchangeRabbitMQ(
-        RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{CLASSIFIER_ID}"]
+    if not 0 <= CLASSIFIER_ID < CLASSIFIER_AMOUNT:
+        raise ValueError("Identidad del clasificador fuera del grupo configurado")
+    heartbeat = HeartbeatServer(int(os.environ["HEARTBEAT_PORT"]))
+    heartbeat.set_state(RECOVERING)
+    heartbeat.start()
+    declare_control_queues(RABBITMQ_HOST, CONTROL_EXCHANGE, CLASSIFIER_AMOUNT)
+    open_classification_queue = lambda: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, CLASSIFICATION_QUEUE)
+    open_control_input = lambda: MessageMiddlewareExchangeRabbitMQ(
+        RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{CLASSIFIER_ID}"],
+        queue_name=f"{CONTROL_EXCHANGE}.{CLASSIFIER_ID}",
     )
-    control_output = ReconnectingPublisher(
-        lambda: MessageMiddlewareExchangeRabbitMQ(
-            RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{i}" for i in range(CLASSIFIER_AMOUNT)]
-        ),
-        IDLE_SECONDS,
-    )
+    control_outputs = {
+        f"{CONTROL_EXCHANGE}.{i}": ReconnectingPublisher(
+            lambda i=i: MessageMiddlewareExchangeRabbitMQ(RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{i}"]),
+            IDLE_SECONDS,
+        ) for i in range(CLASSIFIER_AMOUNT)
+    }
     text_queue = publisher_of(TEXT_QUEUE)
     bio_queue = publisher_of(BIO_QUEUE)
     classifier = Classifier(
-        CLASSIFIER_ID, classification_queue, control_input, control_output,
-        text_queue, bio_queue, open_results_queue, PREFETCH_COUNT,
+        CLASSIFIER_ID, open_classification_queue, open_control_input, control_outputs,
+        text_queue, bio_queue, open_results_queue, JsonlRecoveryLog(os.environ["DATA_DIR"]),
+        max_pending_bytes=int(os.environ["OUTBOX_MAX_PENDING_BYTES"]),
+        recovered=lambda: heartbeat.set_state(OK),
     )
     signal.signal(signal.SIGTERM, lambda signum, frame: classifier.stop())
     try:
         classifier.run()
     finally:
-        close_all([classifier, bio_queue, text_queue, control_output, control_input, classification_queue])
+        heartbeat.stop()
     return 0
 
 

@@ -90,7 +90,7 @@ class Server:
                         batches += 1
                     elif msg_type == external.MsgType.END_OF_DATA:
                         if self._results is not None:
-                            self._results.finish_input(client_id)
+                            self._results.finish_input(client_id, batches)
                         self._publish_end_of_data(classification_queue, client_id, batches)
                         classification_queue.close()
                         classification_queue = None
@@ -119,5 +119,6 @@ class Server:
     # Publica el fin de datos del cliente en la cola de clasificacion, con la cantidad de batches que publico.
     def _publish_end_of_data(self, classification_queue, client_id, batches):
         origin = f"gateway_{self._gateway_id}"
-        classification_queue.send(internal.encode_eof(client_id, self._gateway_id, origin, batches, batches, batches))
+        classification_queue.send(internal.encode_eof(client_id, self._gateway_id, origin, batches, batches, batches,
+                                                       msg_id=f"{origin}:eof"))
         logging.info(f"Cliente {client_id}: EOF publicado en clasificacion ({batches} batches)")

@@ -180,204 +180,6 @@ class ImageCacheTest(unittest.TestCase):
         self.assertEqual(list(Path(self.directory.name).glob("*.tmp")), [])
 
 
-class ImageDownloaderTest(unittest.TestCase):
-
-    def setUp(self):
-        self.input = ConsumerQueue()
-        self.control = GroupControl()
-        self.results = {}
-        self.download_threads = []
-
-        def fetch(url, *, stop_event):
-            self.download_threads.append(threading.get_ident())
-            return bytes(range(256))
-
-        def open_results(gateway_id):
-            return self.results.setdefault(gateway_id, OutputQueue())
-
-        self.worker = ImageDownloader(0, self.input, None, self.control, open_results, fetch, 2, 1_000_000)
-        self.control.workers = [self.worker]
-        self.addCleanup(self.worker.close)
-
-    def start(self, *urls, client_id="c1", gateway_id=3):
-        images = [internal.ImageRequest(f"Person {i}", f"https://wiki/{i}", url) for i, url in enumerate(urls)]
-        self.input.deliver(self.worker, internal.encode_images(client_id, gateway_id, images))
-
-    def finish(self):
-        self.input.until(lambda: self.worker._active is None)
-
-    def eof(self, origin, processed=1, total=2, sent=1, client_id="c1", gateway_id=3):
-        self.input.deliver(self.worker, internal.encode_eof(client_id, gateway_id, origin, processed, total, sent))
-        self.input.pump()
-
-    def test_streams_original_bytes_and_routes_by_gateway(self):
-        self.start("https://images/1", "https://images/2")
-        self.finish()
-        messages = self.results[3].decoded(internal.MsgType.RESULTS)
-        self.assertEqual(len(messages), 2)
-        self.assertEqual([len(message["rows"]) for message in messages], [1, 1])
-        for i, message in enumerate(messages):
-            self.assertEqual((message["client_id"], message["gateway_id"], message["query"]), ("c1", 3, 2))
-            self.assertEqual(message["rows"][0][:2], [f"Person {i}", f"https://wiki/{i}"])
-            self.assertEqual(bytes(message["rows"][0][2]), bytes(range(256)))
-        self.assertTrue(all(t != threading.get_ident() for t in self.download_threads))
-        self.assertEqual(self.results[3].threads, [threading.get_ident()] * 2)
-        self.assertEqual(self.input.acks, 1)
-
-    def test_download_does_not_block_consumer_or_ack_early(self):
-        entered, release = threading.Event(), threading.Event()
-
-        def fetch(url, *, stop_event):
-            entered.set()
-            release.wait(3)
-            return PNG
-
-        self.worker._download_image = fetch
-        self.addCleanup(release.set)
-        self.start("https://images/1")
-        self.assertTrue(entered.wait(1))
-        self.assertEqual(self.input.acks, 0)
-        self.assertEqual(self.results, {})
-        ran = []
-        self.input.run_in_consumer_thread(lambda: ran.append(True))
-        self.input.pump()
-        self.assertEqual(ran, [True])
-        release.set()
-        self.finish()
-        self.assertEqual(self.input.acks, 1)
-
-    def test_terminal_failure_is_skipped_and_next_image_is_processed(self):
-        def fetch(url, *, stop_event):
-            if url == "bad":
-                raise DownloadError("404")
-            return PNG
-
-        self.worker._download_image = fetch
-        self.start("good", "bad", "another")
-        self.finish()
-        self.assertEqual(len(self.results[3].decoded(internal.MsgType.RESULTS)), 2)
-        self.assertEqual((self.worker._processed["c1"], self.worker._sent["c1"]), (1, 2))
-        self.assertEqual(self.input.acks, 1)
-
-    def test_all_failed_downloads_still_allow_query_completion(self):
-        def fetch(url, *, stop_event):
-            raise DownloadError("unavailable")
-
-        self.worker._download_image = fetch
-        self.start("bad", "bad")
-        self.finish()
-        self.eof("filter_biography_0", processed=1, total=1, sent=1)
-        self.eof("filter_biography_1", processed=0, total=1, sent=0)
-        [eof] = self.results[3].decoded(internal.MsgType.EOF)
-        self.assertEqual((eof["query"], eof["processed"], eof["total"], eof["sent"]), (2, 1, 1, 0))
-
-    def test_eof_during_active_download_is_deferred_until_result(self):
-        release = threading.Event()
-        self.addCleanup(release.set)
-
-        def fetch(url, *, stop_event):
-            release.wait(3)
-            return PNG
-
-        self.worker._download_image = fetch
-        self.start("https://images/1")
-        for origin in ("filter_biography_0", "filter_biography_1"):
-            _, value = internal.decode(internal.encode_eof("c1", 3, origin, 1, 2, 1))
-            self.worker._on_upstream(internal.MsgType.EOF, value)
-        self.assertEqual(self.results, {})
-        release.set()
-        self.finish()
-        kinds = [internal.decode(message)[0] for message in self.results[3].messages]
-        self.assertEqual(kinds, [internal.MsgType.RESULTS, internal.MsgType.EOF])
-        [eof] = self.results[3].decoded(internal.MsgType.EOF)
-        self.assertEqual((eof["processed"], eof["total"], eof["sent"]), (1, 2, 1))
-
-    def test_batch_after_local_eof_publishes_late_counts(self):
-        self.eof("filter_biography_0", processed=1, total=1, sent=1)
-        self.eof("filter_biography_1", processed=0, total=1, sent=0)
-        self.start("https://images/1")
-        self.finish()
-        [eof] = self.results[3].decoded(internal.MsgType.EOF)
-        [late] = self.results[3].decoded(internal.MsgType.LATE_EOF)
-        self.assertEqual((eof["processed"], eof["total"], eof["sent"]), (0, 1, 0))
-        self.assertEqual((late["processed"], late["sent"], late["query"]), (1, 1, 2))
-
-    def test_zero_input_emits_query_eof_to_correct_gateway(self):
-        self.eof("filter_biography_0", processed=0, total=0, sent=0, client_id="empty", gateway_id=7)
-        self.assertEqual(self.results, {})
-        self.eof("filter_biography_1", processed=0, total=0, sent=0, client_id="empty", gateway_id=7)
-        [eof] = self.results[7].decoded(internal.MsgType.EOF)
-        self.assertEqual((eof["client_id"], eof["query"], eof["processed"], eof["total"], eof["sent"]),
-                         ("empty", 2, 0, 0, 0))
-
-    def test_waits_for_late_upstream_processing(self):
-        self.eof("filter_biography_0", processed=0, total=1, sent=0)
-        self.eof("filter_biography_1", processed=0, total=1, sent=0)
-        self.assertEqual(self.results, {})
-        self.input.deliver(self.worker, internal.encode_late_eof("c1", 3, "filter_biography_0", 1, 0))
-        self.input.pump()
-        self.assertEqual(len(self.results[3].decoded(internal.MsgType.EOF)), 1)
-
-    def test_serialized_result_limit_is_enforced(self):
-        self.worker._max_result_bytes = 100
-        self.start("https://images/1")
-        self.finish()
-        self.assertEqual(self.results, {})
-        self.assertEqual(self.worker._sent["c1"], 0)
-        self.assertEqual(self.input.acks, 1)
-
-    def test_publication_failure_leaves_batch_unacknowledged(self):
-        output = OutputQueue()
-        self.worker._open_results_queue = lambda gateway_id: output
-        with patch.object(output, "send", side_effect=RuntimeError("broker unavailable")):
-            self.start("https://images/1")
-            with self.assertRaises(RuntimeError):
-                self.finish()
-        self.assertEqual(self.input.acks, 0)
-
-    def test_unexpected_download_error_is_not_treated_as_skippable(self):
-        def fetch(url, *, stop_event):
-            raise RuntimeError("programming error")
-
-        self.worker._download_image = fetch
-        self.start("https://images/1")
-        with self.assertRaises(RuntimeError):
-            self.finish()
-        self.assertEqual(self.input.acks, 0)
-
-    def test_stop_cancels_active_batch_without_ack(self):
-        entered = threading.Event()
-
-        def fetch(url, *, stop_event):
-            entered.set()
-            stop_event.wait(3)
-            raise DownloadCancelled()
-
-        self.worker._download_image = fetch
-        self.start("https://images/1")
-        self.assertTrue(entered.wait(1))
-        self.worker.stop()
-        self.worker.close()
-        self.input.pump()
-        self.assertTrue(self.input.stopped)
-        self.assertEqual(self.input.acks, 0)
-        self.assertEqual(self.results, {})
-
-    def test_clients_use_separate_gateway_publishers(self):
-        for client, gateway in (("a", 1), ("b", 5)):
-            self.start("https://images/1", client_id=client, gateway_id=gateway)
-            self.finish()
-        self.assertEqual(self.results[1].decoded()[0]["client_id"], "a")
-        self.assertEqual(self.results[5].decoded()[0]["client_id"], "b")
-        self.worker.close()
-        self.assertTrue(all(output.closed for output in self.results.values()))
-
-    def test_malformed_input_is_discarded(self):
-        self.input.deliver(self.worker, b"invalid")
-        self.assertEqual(self.input.acks, 1)
-        self.assertEqual(self.results, {})
-
-
 class DownloadHTTPTest(unittest.TestCase):
 
     def setUp(self):
@@ -448,6 +250,25 @@ class DownloadHTTPTest(unittest.TestCase):
         options = dict(timeout=1, retry_delay=0)
         options.update(kwargs)
         return download_image(self.base_url + path, **options)
+
+    def test_http_and_cache_reads_are_bounded(self):
+        for path in ("/large", "/large-no-length"):
+            with self.subTest(path=path), self.assertRaises(DownloadError):
+                self.fetch(path, max_bytes=100)
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ImageCache(directory)
+            cache.put(self.base_url + "/image", b"x" * 101)
+            with patch("download.urlopen") as network, self.assertRaises(DownloadError):
+                self.fetch("/image", cache=cache, max_bytes=100)
+            network.assert_not_called()
+
+    def test_retry_rechecks_complete_cache_before_starting_http(self):
+        cache = Mock()
+        cache.get.side_effect = [None, PNG]
+        with patch("download.urlopen", side_effect=URLError("offline")) as network:
+            self.assertEqual(self.fetch("/image", cache=cache), PNG)
+        network.assert_called_once()
+        self.assertEqual(cache.get.call_count, 2)
 
     def test_download_preserves_original_bytes(self):
         self.assertEqual(self.fetch("/image"), PNG)

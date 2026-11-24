@@ -60,5 +60,9 @@ class MessageMiddlewareExchange(MessageMiddleware):
 
 class MessageMiddlewareQueue(MessageMiddleware):
     @abstractmethod
+    def start_consuming(self, on_message_callback, *, can_accept=None):
+        pass
+
+    @abstractmethod
     def __init__(self, host, queue_name):
         pass

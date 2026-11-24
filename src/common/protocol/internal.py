@@ -1,7 +1,7 @@
 from enum import IntEnum
 from typing import List, NamedTuple, Optional
 
-from . import articles, external
+from . import articles, external, q2
 
 
 # Tipos de mensaje entre nodos.
@@ -20,10 +20,15 @@ class MsgType(IntEnum):
     PARTIAL_AVERAGE = 11
     CANDIDATES = 12
     FINAL_AVERAGE = 13
+    CLIENT_DONE = 14
+    Q2_MANIFEST = 15
+    Q2_STATUS_REQUEST = 16
+    Q2_STATUS_REPLY = 17
 
 
 # Campos que tiene que traer cada mensaje de control.
 REQUIRED_FIELDS = {
+    MsgType.CLIENT_DONE: ("gateway_id", "msg_id"),
     MsgType.EOF: ("gateway_id", "origin", "processed", "total", "sent"),
     MsgType.LATE_EOF: ("gateway_id", "origin", "processed", "sent"),
     MsgType.WORDS: ("gateway_id",),
@@ -140,17 +145,61 @@ def _encode_rows(msg_type, client_id, gateway_id, rows, extra_fields=None):
 
 
 # Arma el mensaje con un batch de filas para la cola de texto.
-def encode_texts(client_id, gateway_id, texts):
-    return _encode_rows(MsgType.TEXTS, client_id, gateway_id, texts)
+def encode_texts(client_id, gateway_id, texts, msg_id=None):
+    return _encode_rows(MsgType.TEXTS, client_id, gateway_id, texts,
+                        {"msg_id": external.serialize(msg_id)} if msg_id is not None else None)
 
 
 # Arma el mensaje con un batch de filas para la cola de bio.
-def encode_bios(client_id, gateway_id, bios):
-    return _encode_rows(MsgType.BIOS, client_id, gateway_id, bios)
+def encode_bios(client_id, gateway_id, bios, msg_id=None):
+    return _encode_rows(MsgType.BIOS, client_id, gateway_id, bios,
+                        {"msg_id": external.serialize(msg_id)} if msg_id is not None else None)
 
 
-def encode_images(client_id, gateway_id, images):
-    return _encode_rows(MsgType.IMAGES, client_id, gateway_id, images)
+def encode_images(client_id, gateway_id, images, msg_id=None, *, bio_id=None, job_ids=None):
+    extra = {key: external.serialize(value) for key, value in
+             (("msg_id", msg_id), ("bio_id", bio_id), ("job_ids", job_ids)) if value is not None}
+    return _encode_rows(MsgType.IMAGES, client_id, gateway_id, images, extra)
+
+
+def encode_q2_manifest(client_id, gateway_id, bio_id, jobs):
+    value = dict(type=MsgType.Q2_MANIFEST, client_id=client_id, gateway_id=gateway_id,
+                 query=2, msg_id=f"{bio_id}:manifest", bio_id=bio_id, jobs=jobs)
+    q2.manifest(value)
+    return external.serialize(value)
+
+
+def encode_q2_source_control(kind, value):
+    if kind not in (MsgType.EOF, MsgType.LATE_EOF):
+        raise external.ProtocolError("Tipo de control Q2 invalido")
+    q2.source(value, kind == MsgType.EOF)
+    return external.serialize(dict(value, type=kind, query=2, stage="classifier"))
+
+
+def encode_q2_status_request(client_id, gateway_id, job_id, downloader_id, correlation_id):
+    value = dict(type=MsgType.Q2_STATUS_REQUEST, client_id=client_id, gateway_id=gateway_id,
+                 query=2, job_id=job_id, downloader_id=downloader_id, correlation_id=correlation_id)
+    q2.status(value)
+    return external.serialize(value)
+
+
+def encode_q2_status_reply(request, status, outcome=None):
+    value = {key: request[key] for key in
+             ("client_id", "gateway_id", "job_id", "downloader_id", "correlation_id")}
+    value.update(type=MsgType.Q2_STATUS_REPLY, query=2, status=status)
+    if outcome is not None:
+        value["outcome"] = outcome
+    q2.status(value, reply=True)
+    return external.serialize(value)
+
+
+def encode_q2_outcome(client_id, gateway_id, job_id, outcome, rows=(), reason=None):
+    value = dict(type=MsgType.RESULTS, client_id=client_id, gateway_id=gateway_id,
+                 query=2, msg_id=job_id + ":q2", outcome=outcome, rows=[list(row) for row in rows])
+    if reason is not None:
+        value["reason"] = reason
+    q2.outcome(value)
+    return external.serialize(value)
 
 
 def encode_partial_average(client_id, gateway_id, partial_average):
@@ -186,7 +235,8 @@ def encode_serialized_rows(msg_type, client_id, gateway_id, serialized_rows, ext
 
 
 # Arma el EOF de un cliente con lo que proceso quien lo manda, el total esperado y lo que le mando a este destino.
-def encode_eof(client_id, gateway_id, origin, processed, total, sent, query=None):
+def encode_eof(client_id, gateway_id, origin, processed, total, sent, query=None, *,
+               msg_id=None, processed_ids=None, sent_ids=None):
     eof = {
         "type": MsgType.EOF,
         "client_id": client_id,
@@ -198,11 +248,13 @@ def encode_eof(client_id, gateway_id, origin, processed, total, sent, query=None
     }
     if query is not None:
         eof["query"] = query
+    _add_tracking(eof, msg_id, processed_ids, sent_ids)
     return external.serialize(eof)
 
 
 # Arma el aviso de un batch que se proceso despues de mandar el EOF de ese cliente.
-def encode_late_eof(client_id, gateway_id, origin, processed, sent, query=None):
+def encode_late_eof(client_id, gateway_id, origin, processed, sent, query=None, *,
+                    msg_id=None, processed_ids=None, sent_ids=None):
     late_eof = {
         "type": MsgType.LATE_EOF,
         "client_id": client_id,
@@ -213,7 +265,19 @@ def encode_late_eof(client_id, gateway_id, origin, processed, sent, query=None):
     }
     if query is not None:
         late_eof["query"] = query
+    _add_tracking(late_eof, msg_id, processed_ids, sent_ids)
     return external.serialize(late_eof)
+
+
+def _add_tracking(value, msg_id, processed_ids, sent_ids):
+    for key, field in (("msg_id", msg_id), ("processed_ids", processed_ids), ("sent_ids", sent_ids)):
+        if field is not None:
+            value[key] = field
+
+
+def encode_client_done(client_id, gateway_id):
+    return external.serialize({"type": MsgType.CLIENT_DONE, "client_id": client_id,
+                               "gateway_id": gateway_id, "msg_id": f"gateway_{gateway_id}:done"})
 
 
 # Valida que cada fila tenga los campos del tipo y las convierte en ese tipo.
@@ -258,6 +322,10 @@ def decode(message):
         raise external.ProtocolError(f"Al mensaje le faltan campos: {', '.join(missing)}")
     if "msg_id" in value and (not isinstance(value["msg_id"], str) or not value["msg_id"]):
         raise external.ProtocolError("El msg_id tiene que ser un string no vacio")
+    for field in ("processed_ids", "sent_ids"):
+        if field in value and (not isinstance(value[field], list)
+                               or any(not isinstance(i, str) or not i for i in value[field])):
+            raise external.ProtocolError(f"{field} debe ser una lista de ids")
     if msg_type == MsgType.ARTICLES:
         value["articles"] = articles.decode_batch(value)
     elif msg_type == MsgType.TEXTS:
@@ -282,4 +350,14 @@ def decode(message):
             _nonnegative_count(candidate.word_count)
             if candidate.url is not None and not isinstance(candidate.url, str):
                 raise external.ProtocolError("La URL tiene que ser un string o null")
+    if msg_type == MsgType.Q2_MANIFEST:
+        q2.manifest(value)
+    elif msg_type in (MsgType.Q2_STATUS_REQUEST, MsgType.Q2_STATUS_REPLY):
+        q2.status(value, reply=msg_type == MsgType.Q2_STATUS_REPLY)
+    elif msg_type == MsgType.RESULTS and value.get("query") == 2:
+        q2.outcome(value)
+    elif msg_type in (MsgType.EOF, MsgType.LATE_EOF) and value.get("query") == 2:
+        if value.get("stage") != "classifier":
+            raise external.ProtocolError("Q2 requiere controles del clasificador")
+        q2.source(value, msg_type == MsgType.EOF)
     return msg_type, value

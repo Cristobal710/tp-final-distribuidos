@@ -9,7 +9,7 @@ services:
     image: tp-rabbitmq
     container_name: rabbitmq
     healthcheck:
-      test: rabbitmq-diagnostics check_port_connectivity
+      test: [CMD, su-exec, rabbitmq, rabbitmq-diagnostics, check_port_connectivity]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -30,6 +30,7 @@ services:
     environment:
       GATEWAY_ID: 0
       CLASSIFIER_AMOUNT: 5
+      FILTER_BIOGRAPHY_AMOUNT: 5
       IMAGE_DOWNLOADER_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
 
@@ -44,6 +45,10 @@ services:
     environment:
       CLASSIFIER_ID: 0
       CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/classifier_0:/data
 
   classifier_1:
     build:
@@ -56,6 +61,10 @@ services:
     environment:
       CLASSIFIER_ID: 1
       CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/classifier_1:/data
 
   classifier_2:
     build:
@@ -68,6 +77,10 @@ services:
     environment:
       CLASSIFIER_ID: 2
       CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/classifier_2:/data
 
   classifier_3:
     build:
@@ -80,6 +93,10 @@ services:
     environment:
       CLASSIFIER_ID: 3
       CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/classifier_3:/data
 
   classifier_4:
     build:
@@ -92,6 +109,10 @@ services:
     environment:
       CLASSIFIER_ID: 4
       CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/classifier_4:/data
 
   filter_biography_0:
     build:
@@ -104,7 +125,10 @@ services:
     environment:
       FILTER_BIOGRAPHY_ID: 0
       FILTER_BIOGRAPHY_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/filter_biography_0:/data
 
   filter_biography_1:
     build:
@@ -117,7 +141,10 @@ services:
     environment:
       FILTER_BIOGRAPHY_ID: 1
       FILTER_BIOGRAPHY_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/filter_biography_1:/data
 
   filter_biography_2:
     build:
@@ -130,7 +157,10 @@ services:
     environment:
       FILTER_BIOGRAPHY_ID: 2
       FILTER_BIOGRAPHY_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/filter_biography_2:/data
 
   filter_biography_3:
     build:
@@ -143,7 +173,10 @@ services:
     environment:
       FILTER_BIOGRAPHY_ID: 3
       FILTER_BIOGRAPHY_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/filter_biography_3:/data
 
   filter_biography_4:
     build:
@@ -156,7 +189,10 @@ services:
     environment:
       FILTER_BIOGRAPHY_ID: 4
       FILTER_BIOGRAPHY_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/filter_biography_4:/data
 
   image_downloader_0:
     build:
@@ -169,10 +205,12 @@ services:
     environment:
       IMAGE_DOWNLOADER_ID: 0
       IMAGE_DOWNLOADER_AMOUNT: 5
-      FILTER_BIOGRAPHY_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
+      - ./.state/image_downloader_0:/data
       - ./.cache/q2:/cache/q2
 
   image_downloader_1:
@@ -186,10 +224,12 @@ services:
     environment:
       IMAGE_DOWNLOADER_ID: 1
       IMAGE_DOWNLOADER_AMOUNT: 5
-      FILTER_BIOGRAPHY_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
+      - ./.state/image_downloader_1:/data
       - ./.cache/q2:/cache/q2
 
   image_downloader_2:
@@ -203,10 +243,12 @@ services:
     environment:
       IMAGE_DOWNLOADER_ID: 2
       IMAGE_DOWNLOADER_AMOUNT: 5
-      FILTER_BIOGRAPHY_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
+      - ./.state/image_downloader_2:/data
       - ./.cache/q2:/cache/q2
 
   image_downloader_3:
@@ -220,10 +262,12 @@ services:
     environment:
       IMAGE_DOWNLOADER_ID: 3
       IMAGE_DOWNLOADER_AMOUNT: 5
-      FILTER_BIOGRAPHY_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
+      - ./.state/image_downloader_3:/data
       - ./.cache/q2:/cache/q2
 
   image_downloader_4:
@@ -237,10 +281,12 @@ services:
     environment:
       IMAGE_DOWNLOADER_ID: 4
       IMAGE_DOWNLOADER_AMOUNT: 5
-      FILTER_BIOGRAPHY_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
+      - ./.state/image_downloader_4:/data
       - ./.cache/q2:/cache/q2
 
   text_processor_0:

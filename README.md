@@ -13,10 +13,12 @@ Sistema distribuido que analiza los artículos en inglés y francés del dataset
 `make test`: corre los tests dentro de un contenedor.
 
 `make test-reduced`: construye las imagenes, corre los tests y ejecuta todo el sistema con dos clientes de
-15 articulos cada uno. Compara Q1–Q5 y verifica los bytes de Q2 contra la cache de archivos.
+15 articulos cada uno. Compara Q1–Q5 y verifica la integridad de las imagenes aceptadas de Q2.
 
 `make test-q2-live`: ejecuta Q2 con los dos subsets y descargas HTTP reales; repite la entrada con la cache
-cargada y exige las mismas imagenes sin nuevos pedidos HTTP. Guarda los informes en `.artifacts/q2-live/`.
+cargada y exige los bytes de la instantanea de cache sin nuevos pedidos HTTP. Guarda los informes en `.artifacts/q2-live/`.
+
+`make test-q2-recovery`: verifica recuperacion de Q2 con SIGKILL, procesos reales, RabbitMQ aislado y HTTP local.
 
 `make test-full`: construye una particion real de 2 GB desde `~/Downloads/distr_dataset.zip`, ejecuta un solo
 cliente contra todos los nodos y compara Q1–Q5 recibidas por TCP contra un calculo independiente.
@@ -223,8 +225,11 @@ docker-compose.subsets.yaml  agrega client_1 y hace que cada cliente mande su su
 | `RABBITMQ_HOST` | Host de RabbitMQ | `rabbitmq` |
 | `CLASSIFICATION_QUEUE` | Cola donde publica los artículos | `clasificacion` |
 | `RESULTS_QUEUE_PREFIX` | Cola consumida: prefijo seguido de `.<GATEWAY_ID>` | `resultados` |
-| `CLASSIFIER_AMOUNT` | Origenes esperados para Q1 | `1` |
-| `IMAGE_DOWNLOADER_AMOUNT` | Origenes esperados para Q2 | `1` |
+| `CLASSIFIER_AMOUNT` | Origenes de entrada para Q1 y Q2 | `1` |
+| `FILTER_BIOGRAPHY_AMOUNT` | Destinos de CLIENT_DONE del filtro | `1` |
+| `FILTER_CONTROL_EXCHANGE` | Control durable de filtros | `control_filter_biography` |
+| `DOWNLOADER_CONTROL_EXCHANGE` | Estado y CLIENT_DONE de descargadores | `control_image_downloader` |
+| `IMAGE_DOWNLOADER_AMOUNT` | Destinos de control y estado de Q2 | `1` |
 | `COMPARATOR_AMOUNT` | Origenes esperados para Q5 | `1` |
 | `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar la conexion a clasificacion | `30` |
 
@@ -253,11 +258,13 @@ verifica este comportamiento contra un broker real.
 |---|---|---|
 | `FILTER_BIOGRAPHY_ID` | Identificador del filtro | `0` |
 | `FILTER_BIOGRAPHY_AMOUNT` | Cantidad de filtros | `1` |
-| `CLASSIFIER_AMOUNT` | Cantidad de clasificadores, cuyos EOF espera | `1` |
 | `RABBITMQ_HOST` | Host de RabbitMQ | `rabbitmq` |
 | `BIO_QUEUE` | Cola de candidatos de Q2 | `bio` |
 | `IMAGES_QUEUE` | Cola compartida de pedidos de imagen | `imagenes` |
-| `CONTROL_EXCHANGE` | Exchange para compartir EOF entre filtros | `control_filter_biography` |
+| `CONTROL_EXCHANGE` | Control durable de CLIENT_DONE | `control_filter_biography` |
+| `RESULTS_QUEUE_PREFIX` | Manifiestos y controles por gateway | `resultados` |
+| `DATA_DIR` | Journal privado del filtro | `/data` |
+| `OUTBOX_MAX_PENDING_BYTES` | Limite blando de salidas pendientes mas una transaccion | `67108864` |
 | `MAX_BATCH_ROWS` | Maximo de pedidos por mensaje | `200` |
 | `MAX_BATCH_BYTES` | Maximo de bytes del mensaje completo | `1048576` |
 | `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar una conexion de salida | `30` |
@@ -268,10 +275,13 @@ verifica este comportamiento contra un broker real.
 |---|---|---|
 | `IMAGE_DOWNLOADER_ID` | Identificador del descargador | `0` |
 | `IMAGE_DOWNLOADER_AMOUNT` | Cantidad de descargadores | `1` |
-| `FILTER_BIOGRAPHY_AMOUNT` | Cantidad de filtros, cuyos EOF espera | `1` |
 | `RABBITMQ_HOST` | Host de RabbitMQ | `rabbitmq` |
 | `IMAGES_QUEUE` | Cola compartida de pedidos de imagen | `imagenes` |
-| `CONTROL_EXCHANGE` | Exchange para compartir EOF entre descargadores | `control_image_downloader` |
+| `CONTROL_EXCHANGE` | Respuestas de estado y CLIENT_DONE | `control_image_downloader` |
+| `DATA_DIR` | Journal y payloads privados | `/data` |
+| `MAX_PENDING_BATCHES` | Pedidos aceptados sin resolver | `2` |
+| `OUTBOX_MAX_PENDING_BYTES` | Capacidad para una salida pendiente | `67108864` |
+| `Q2_STATUS_RETRY_SECONDS` | Intervalo de reintento de consulta recuperada | `5` |
 | `RESULTS_QUEUE_PREFIX` | Prefijo de las colas por gateway | `resultados` |
 | `DOWNLOAD_TIMEOUT_SECONDS` | Timeout de las operaciones de red y presupuesto por intento, revisado entre lecturas | `10` |
 | `DOWNLOAD_RETRY_SECONDS` | Espera inicial entre intentos; se duplica hasta 60 segundos o la espera inicial si es mayor, respetando Retry-After | `1` |
@@ -377,49 +387,39 @@ verifica este comportamiento contra un broker real.
 
 ## Q2
 
-El clasificador publica en `bio` los articulos creados hasta 2020 con sections e image_url no nulos.
-Filter biography busca `biography` o `biographie` sin distinguir mayusculas en el string completo de sections.
-Para los que coinciden publica `ImageRequest(name, url, image_url)` en `imagenes`, conservando client_id y gateway_id.
-Los mensajes respetan los limites de filas y de bytes, incluyendo el sobre JSON. Un pedido individual demasiado grande se descarta.
+El clasificador envia a `bio` los articulos hasta 2020 con sections e image_url.
+Filter biography busca `biography` o `biographie` sin distinguir mayusculas,
+asigna IDs estables por posicion dentro del batch y guarda pedidos de imagenes
+y un manifiesto con la cantidad de trabajos antes del ACK. Cada replica tiene
+su journal en `.state/filter_biography_<id>`.
 
-Image downloader procesa un batch por vez (prefetch 1), con un solo pedido HTTP activo por instancia en un hilo aparte.
-El hilo del consumidor sigue atendiendo RabbitMQ y es el unico que publica, actualiza contadores y hace ack.
-Cada descarga exitosa publica una fila `[name, url, image_bytes]` en `resultados.<gateway_id>`, con `query=2`.
-image_bytes es una lista de enteros de 0 a 255 que conserva el archivo original. No se acumulan imagenes entre resultados.
+El descargador guarda los pedidos antes del ACK, admite dos pedidos pendientes
+y usa un unico hilo para consultar, descargar, guardar y publicar. Al recuperar
+un trabajo sin decision consulta al gateway antes de leer cache o HTTP. Una
+salida ya guardada se reenvia directamente con los mismos bytes hasta registrar
+la confirmacion del broker. Su journal y payloads privados estan en
+`.state/image_downloader_<id>`.
 
-`DOWNLOAD_INTERVAL_SECONDS` vale `0` por defecto: cada descargador puede iniciar la siguiente descarga sin una espera fija.
-Las dos replicas del Compose permiten hasta dos descargas simultaneas, con un solo pedido HTTP activo por instancia.
-El backoff y Retry-After siguen aplicandose a los reintentos.
-Para separar los inicios de intentos HTTP por descargador, incluidos los reintentos:
-`DOWNLOAD_INTERVAL_SECONDS=3 make run-subsets`.
-Esa espera ocurre en el hilo de descarga, se puede cancelar con SIGTERM y no consume el timeout de red.
+La cache compartida `.cache/q2` conserva archivos completos por SHA-256 de URL,
+con lock y reemplazo atomico. `IMAGE_CACHE_DIR=` la desactiva. Se consulta antes
+de cada intento HTTP y no revalida URLs ni borra imagenes automaticamente.
+`DOWNLOAD_INTERVAL_SECONDS` espacia los intentos por replica; por defecto vale 0.
+HTTP conserva los bytes originales, exige image/* y reintenta timeouts, errores
+de conexion, 429 y 5xx con backoff y Retry-After hasta obtener la imagen o cancelar.
+Los errores permanentes y resultados que exceden 64 MiB generan un descarte
+terminal. Los bytes crudos tambien estan acotados; no se retoman cuerpos parciales.
 
-Los dos descargadores comparten una cache de archivos en `.cache/q2/`, montada en `/cache/q2`.
-Cada imagen ocupa un archivo `.img` con sus bytes originales y el SHA-256 de su URL como nombre; no usa bases de datos.
-Guarda solo descargas exitosas y se conserva entre ejecuciones y reconstrucciones.
-Un lock sobre `cache.lock` coordina las replicas, y las escrituras usan un archivo temporal y un reemplazo atomico.
-Una imagen en cache evita el HTTP y la espera, pero cada articulo sigue generando su propio resultado.
-La cache no tiene limite de capacidad, TTL ni eliminacion automatica: conserva las imagenes hasta que se borren manualmente.
-`IMAGE_CACHE_DIR= make run-subsets` la desactiva. Los errores de lectura o escritura de cache no impiden la descarga.
-La cache no revalida URLs: para comprobar cambios en el servidor hay que desactivarla o quitar `.cache/q2/` con el sistema detenido.
-Dos misses simultaneos de la misma URL pueden descargarla dos veces; no se coordinan descargas entre replicas.
+El gateway acepta solo el primer exito o descarte de cada trabajo. Las URLs
+repetidas de articulos distintos siguen generando trabajos distintos. Q2 termina
+cuando los IDs de los clasificadores cubren la entrada, hay un manifiesto por
+biografia y una decision por posicion. No depende de EOF de filtros o descargadores.
+Tras completar las cinco consultas, CLIENT_DONE permite retirar journals y
+payloads; se conservan las marcas terminales. Los controles y el heartbeat
+siguen funcionando con el consumidor de datos pausado por capacidad.
 
-HTTP usa la biblioteca estandar de Python y un User-Agent identificable, sigue redirects y exige Content-Type image/*.
-Los timeouts, errores de conexion, HTTP 429 y 5xx se reintentan sin limite de intentos hasta descargar la imagen o recibir SIGTERM.
-La espera exponencial crece hasta 60 segundos (o la espera inicial si es mayor), para no desbordar tras muchos reintentos.
-Si el servidor indica un `Retry-After` mayor, se respeta esa espera; SIGTERM puede interrumpirla.
-Las URL invalidas, otros errores HTTP y respuestas vacias o que no son imagenes se descartan.
-Las descargas y las lecturas de cache no tienen limite por imagen, con o sin Content-Length.
-El resultado JSON completo tiene un limite de 64 MiB, igual al maximo del protocolo, porque ocupa mas que la imagen original.
-SIGTERM cancela los reintentos y deja sin ack el batch que no termino. Un fallo de publicacion tambien deja el batch sin ack;
-si vuelve a entregarse despues de una publicacion parcial, puede repetir resultados.
-
-Los EOF y LATE_EOF se coordinan por etapa como en Text processor: cada replica comparte los avisos de la etapa anterior
-y publica sus cantidades de mensajes procesados y enviados. Un descargador con trabajo activo difiere su EOF hasta terminarlo.
-Los batches sin coincidencias o con todas las descargas fallidas igual cuentan como procesados y permiten terminar Q2 sin resultados.
-La cantidad de filtros y de descargadores se elige en `nodes.env`.
-
-El gateway consume `resultados.<gateway_id>` y envia cada resultado al cliente por su conexion TCP original.
+Ver [recuperacion de Q2](docs/recuperacion_q2.md) para protocolo, limites,
+orden de persistencia, supuestos y pruebas. El despliegue debe hacerse entre
+ejecuciones de clientes, con el mismo protocolo y configuracion en las replicas.
 
 ## Q3 y Q4
 
@@ -487,7 +487,7 @@ la comparacion contra un calculo directo, con varios clientes, replicas, ordenes
 
 El cliente recibe en un hilo mientras otro envia articulos. El gateway mantiene la conexion despues de `END_OF_DATA`,
 publica el EOF de entrada y espera los cinco finales. Un consumidor de resultados por gateway enruta por client_id.
-Q1 y Q2 verifican processed/total y mensajes recibidos/sent; Q3 y Q4 esperan el unico nodo final del cliente;
+Q1 verifica identidades de batches y Q2 cobertura de clasificadores, manifiestos y decisiones; Q3 y Q4 esperan el unico nodo final del cliente;
 Q5 espera todos los comparadores y sus cantidades locales de sent.
 
 El protocolo externo conserva ARTICLES=1 y END_OF_DATA=2 y agrega RESULTS=3 (`{query, rows}`),

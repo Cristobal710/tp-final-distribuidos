@@ -55,6 +55,12 @@ class Q2ImageValidationTest(unittest.TestCase):
         received.write_bytes(b"corrupt")
         self.assertFalse(validate_images(self.actual, self.expected)["passed"])
 
+    def test_later_cache_replacement_does_not_invalidate_accepted_output(self):
+        _, cached, _ = self.save_image(b"accepted")
+        cached.write_bytes(b"later observation")
+        self.assertTrue(validate_images(self.actual, self.expected, cache_directory=None)["passed"])
+        self.assertFalse(validate_images(self.actual, self.expected, self.cache)["passed"])
+
     def test_wrong_size_or_unknown_article_fails(self):
         _, _, row = self.save_image(b"original")
         row[3] += 1
