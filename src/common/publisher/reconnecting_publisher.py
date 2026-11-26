@@ -5,7 +5,7 @@ import time
 # Un publicador ocioso puede perder su conexion por falta de heartbeats.
 class ReconnectingPublisher:
 
-    def __init__(self, open_publisher, idle_seconds=30, clock=time.monotonic):
+    def __init__(self, open_publisher, idle_seconds: float = 30.0, clock=time.monotonic):
         self._open = open_publisher
         self._idle_seconds = idle_seconds
         self._clock = clock

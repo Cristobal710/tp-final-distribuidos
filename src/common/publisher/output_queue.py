@@ -16,7 +16,11 @@ class PendingOutput:
 
     @property
     def size(self):
-        return len(self.body) if self.body is not None else self.body_ref["size"]
+        if self.body is not None:
+            return len(self.body)
+        if self.body_ref is None:
+            raise ValueError("La salida requiere cuerpo o referencia")
+        return self.body_ref["size"]
 
 
 class OutputQueue:

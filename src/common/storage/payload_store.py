@@ -7,7 +7,6 @@ from pathlib import Path
 
 from .jsonl_recovery_log import _sync_directory
 
-
 class PayloadStore:
     def __init__(self, directory, max_bytes=64 * 1024 * 1024):
         if max_bytes < 1:

@@ -285,6 +285,8 @@ class Classifier:
         deferred, self._deferred = self._deferred, {}
         for source, args in deferred.items():
             queue = self._control_input if source == "control" else self._classification_queue
+            if queue == None:
+                return
             queue.run_in_consumer_thread(lambda s=source, a=args: self._receive(s, *a))
 
     def _publisher(self, destination):

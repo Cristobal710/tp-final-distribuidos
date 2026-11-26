@@ -59,9 +59,9 @@ class JsonlRecoveryLog(RecoveryLog):
                 try:
                     envelope = json.loads(line)
                     data = envelope["data"]
-                    if (data["version"] != 1 or data["sequence"] != sequence
+                    if (data["sequence"] != sequence
                             or hashlib.sha256(_json(data)).hexdigest() != envelope["sha256"]):
-                        raise ValueError("version, secuencia o checksum invalido")
+                        raise ValueError("secuencia o checksum invalido")
                     self._path(data["client_id"])
                     if "record" not in data:
                         raise ValueError("Falta el registro")
@@ -97,7 +97,7 @@ class JsonlRecoveryLog(RecoveryLog):
         self._ready = True
 
     def _write(self, path, client_id, record, sequence):
-        data = {"version": 1, "sequence": sequence, "client_id": client_id, "record": record}
+        data = {"sequence": sequence, "client_id": client_id, "record": record}
         try:
             data = json.loads(_json(data))
             payload = _json(data)
