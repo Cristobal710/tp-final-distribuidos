@@ -5,8 +5,10 @@ import sys
 
 from average import Average
 from common.heartbeat import HeartbeatServer
+from common.heartbeat.heartbeat_server import OK, RECOVERING
 from common.middleware import MessageMiddlewareQueueRabbitMQ
 from common.publisher import ReconnectingPublisher
+from common.storage import JsonlRecoveryLog
 
 
 def close_all(connections):
@@ -20,7 +22,9 @@ def close_all(connections):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("pika").setLevel(logging.WARNING)
-    HeartbeatServer(int(os.environ["HEARTBEAT_PORT"])).start()
+    heartbeat = HeartbeatServer(int(os.environ["HEARTBEAT_PORT"]))
+    heartbeat.set_state(RECOVERING)
+    heartbeat.start()
     average_id = int(os.environ["AVERAGE_ID"])
     average_amount = int(os.environ["AVERAGE_AMOUNT"])
     comparator_amount = int(os.environ["COMPARATOR_AMOUNT"])
@@ -41,7 +45,8 @@ def main():
             )
             for target in range(comparator_amount)
         ]
-        worker = Average(average_id, input_queue, outputs, processor_amount)
+        worker = Average(average_id, input_queue, outputs, processor_amount,
+                         JsonlRecoveryLog(os.environ["DATA_DIR"]), recovered=lambda: heartbeat.set_state(OK))
         connections.append(worker)
         signal.signal(signal.SIGTERM, lambda signum, frame: worker.stop())
         worker.run()

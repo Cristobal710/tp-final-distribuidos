@@ -1,9 +1,9 @@
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from common.protocol import internal
-from common.storage import ClientFiles
+from common.storage import JsonlRecoveryLog
 from comparator import Comparator, exceeds_average
 from tests.q2_fakes import ConsumerQueue, OutputQueue, noop
 
@@ -13,24 +13,38 @@ class ComparatorTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
-        self.input, self.averages = ConsumerQueue(), ConsumerQueue()
-        self.files = ClientFiles(self.directory.name, "comparator_0")
         self.results = {}
+        self.worker = self.start()
+        self.sent_ids = 0
+
+    def start(self):
+        self.input, self.averages = ConsumerQueue(), ConsumerQueue()
 
         def open_results(gateway_id):
             return self.results.setdefault(gateway_id, OutputQueue())
 
-        self.worker = Comparator(0, self.input, self.averages, self.files, open_results, 2, 2, 1000, drain_rows=2)
-        self.addCleanup(self.worker.close)
+        worker = Comparator(0, self.input, self.averages, open_results, 2, 2, 1000,
+                            JsonlRecoveryLog(self.directory.name))
+        self.addCleanup(worker.close)
+        worker.recover()
+        return worker
 
-    def send(self, *counts, client="c1", gateway=3):
-        rows = [internal.CandidateArticle(f"url-{i}-{count}", count) for i, count in enumerate(counts)]
-        self.input.deliver(self.worker, internal.encode_candidates(client, gateway, rows))
+    def restart(self):
+        self.results = {}
+        self.worker = self.start()
+
+    def send(self, *counts, client="c1", gateway=3, msg_id=None):
+        if msg_id is None:
+            msg_id = f"b{self.sent_ids}:t:c0"
+            self.sent_ids += 1
+        rows = [internal.CandidateArticle(f"url-{msg_id}-{i}", count) for i, count in enumerate(counts)]
+        self.input.deliver(self.worker, internal.encode_candidates(client, gateway, rows, msg_id))
         return rows
 
     def average(self, words, articles, client="c1", gateway=3, pump=True):
         self.worker._on_average_message(
-            internal.encode_average(client, gateway, internal.FinalAverage(words, articles)), self.averages.ack, noop,
+            internal.encode_average(client, gateway, internal.FinalAverage(words, articles), "average_0:avg"),
+            self.averages.ack, noop,
         )
         if pump:
             self.input.pump()
@@ -54,17 +68,19 @@ class ComparatorTest(unittest.TestCase):
         self.assertTrue(exceeds_average(1, internal.FinalAverage(0, 2)))
         self.assertFalse(exceeds_average(2 ** 60, internal.FinalAverage(2 ** 60 + 1, 1)))
 
-    def test_candidates_are_written_before_ack_while_waiting_for_average(self):
+    def test_candidates_are_journaled_before_ack_while_waiting_for_average(self):
         rows = self.send(2, 3, 4)
-        self.assertEqual(list(self.files.read("c1")), [list(row) for row in rows])
+        [(client, record)] = JsonlRecoveryLog(self.directory.name).recover()
+        self.assertEqual((client, record["type"], record["rows"]), ("c1", "CANDIDATES", [list(r) for r in rows]))
         self.assertEqual(self.results, {})
         self.assertEqual(self.input.acks, 1)
 
-    def test_drains_pending_file_and_publishes_only_matches(self):
+    def test_drains_pending_candidates_and_publishes_only_matches_with_derived_ids(self):
         rows = self.send(2, 3, 4)
         self.average(6, 2)
         self.assertEqual(self.result_rows(), [list(rows[2])])
-        self.assertEqual(list(self.files.read("c1")), [])
+        self.assertEqual([v["msg_id"] for v in self.results[3].decoded(internal.MsgType.RESULTS)], ["b0:t:c0:r0"])
+        self.assertEqual(self.worker._clients["c1"].pending, {})
         self.assertEqual(self.averages.acks, 1)
 
     def test_average_ack_is_scheduled_on_its_connection_thread(self):
@@ -74,12 +90,11 @@ class ComparatorTest(unittest.TestCase):
         self.averages.pump()
         self.assertEqual(self.averages.acks, 1)
 
-    def test_candidates_after_average_are_compared_without_spooling(self):
+    def test_candidates_after_average_are_compared_without_waiting(self):
         self.average(2, 1)
-        with patch.object(self.files, "append", wraps=self.files.append) as append:
-            rows = self.send(2, 3)
-        append.assert_not_called()
+        rows = self.send(2, 3)
         self.assertEqual(self.result_rows(), [list(rows[1])])
+        self.assertEqual(self.worker._clients["c1"].pending, {})
 
     def test_eofs_before_average_wait_until_pending_results_are_published(self):
         self.send(4)
@@ -91,7 +106,8 @@ class ComparatorTest(unittest.TestCase):
         self.assertEqual(kinds, [internal.MsgType.RESULTS, internal.MsgType.EOF])
         [eof] = self.results[3].decoded(internal.MsgType.EOF)
         self.assertEqual((eof["query"], eof["processed"], eof["total"], eof["sent"]), (5, 1, 1, 1))
-        self.assertEqual(self.worker._baselines, {})
+        self.assertEqual(eof["msg_id"], "comparator_0:eof:q5")
+        self.assertEqual(self.worker._clients, {})
 
     def test_eofs_before_candidate_wait_for_advertised_messages(self):
         self.average(0, 1)
@@ -110,30 +126,36 @@ class ComparatorTest(unittest.TestCase):
         self.input.deliver(self.worker, internal.encode_late_eof("c1", 3, "text_processor_0", 1, 1))
         self.assertEqual(len(self.results[3].decoded(internal.MsgType.EOF)), 1)
 
-    def test_file_draining_is_bounded_even_when_nothing_matches(self):
-        self.worker._drain_rows = 1
-        self.send(0, 0, 0)
+    def test_draining_takes_one_pending_message_per_step(self):
+        for _ in range(3):
+            self.send(0)
         self.average(10, 1, pump=False)
-        self.input.pending.get_nowait()()  # Acepta el promedio y programa la primera lectura.
-        self.input.pending.get_nowait()()  # Lee solo una fila, aunque no produce resultados.
-        self.assertIn("c1", self.worker._drains)
-        self.assertEqual(self.averages.acks, 0)
-        self.assertEqual(self.results, {})
+        self.input.pending.get_nowait()()
+        self.input.pending.get_nowait()()
+        self.assertEqual(len(self.worker._clients["c1"].pending), 2)
         self.input.pump()
-        self.averages.pump()
-        self.assertNotIn("c1", self.worker._drains)
-        self.assertEqual(self.averages.acks, 1)
+        self.assertEqual(self.worker._clients["c1"].pending, {})
 
-    def test_new_candidates_can_arrive_during_pending_file_drain(self):
-        self.worker._drain_rows = 1
+    def test_new_candidates_can_arrive_during_drain(self):
         old = self.send(2, 3, 4)
         self.average(1, 1, pump=False)
-        self.input.pending.get_nowait()()
         self.input.pending.get_nowait()()
         new = self.send(5)
         self.input.pump()
         self.averages.pump()
         self.assertCountEqual(self.result_rows(), [list(row) for row in old + new])
+
+    def test_repeated_candidates_with_the_same_id_are_compared_once(self):
+        self.send(4, msg_id="b0:t:c0")
+        self.send(4, msg_id="b0:t:c0")
+        self.average(2, 1)
+        self.send(5, msg_id="b1:t:c0")
+        self.send(5, msg_id="b1:t:c0")
+        self.assertEqual(len(self.result_rows()), 2)
+        self.eof("text_processor_0", 2, 2, 2)
+        self.eof("text_processor_1", 0, 2, 0)
+        [eof] = self.results[3].decoded(internal.MsgType.EOF)
+        self.assertEqual((eof["processed"], eof["sent"]), (2, 2))
 
     def test_duplicate_baseline_does_not_replay_pending_results(self):
         self.send(4)
@@ -153,7 +175,7 @@ class ComparatorTest(unittest.TestCase):
         self.input.pump()
         self.averages.pump()
         self.assertEqual(len(self.result_rows()), 1)
-        self.assertEqual(self.worker._baselines["c1"], internal.FinalAverage(2, 1))
+        self.assertEqual(self.worker._clients["c1"].baseline, internal.FinalAverage(2, 1))
 
     def test_no_historical_articles_produces_no_matches_and_completes(self):
         self.send(10, 20)
@@ -170,7 +192,7 @@ class ComparatorTest(unittest.TestCase):
         [eof] = self.results[3].decoded(internal.MsgType.EOF)
         self.assertEqual((eof["processed"], eof["total"], eof["sent"]), (0, 0, 0))
 
-    def test_clients_have_separate_files_baselines_and_gateways(self):
+    def test_clients_have_separate_state_and_gateways(self):
         a = self.send(3, client="a", gateway=0)
         b = self.send(3, client="b", gateway=7)
         self.average(2, 1, client="a", gateway=0)
@@ -182,69 +204,91 @@ class ComparatorTest(unittest.TestCase):
     def test_result_limits_include_envelope_and_batch_row_limit(self):
         self.average(0, 1)
         self.send(1, 2, 3, 4, 5)
-        self.assertEqual([len(v["rows"]) for v in self.results[3].decoded()], [2, 2, 1])
+        values = self.results[3].decoded()
+        self.assertEqual([len(v["rows"]) for v in values], [2, 2, 1])
+        self.assertEqual([v["msg_id"] for v in values], ["b0:t:c0:r0", "b0:t:c0:r1", "b0:t:c0:r2"])
         self.results[3].messages.clear()
         row = internal.CandidateArticle("url", 1)
-        limit = len(internal.encode_results("c1", 3, 5, [row]))
+        limit = len(internal.encode_results("c1", 3, 5, [row], "b1:t:c0:r0"))
         self.worker._max_bytes = limit
         rows = [row, internal.CandidateArticle("X" * 1000, 10), row]
-        self.input.deliver(self.worker, internal.encode_candidates("c1", 3, rows))
+        self.input.deliver(self.worker, internal.encode_candidates("c1", 3, rows, "b1:t:c0"))
         self.assertEqual(self.result_rows(), [list(row), list(row)])
         self.assertTrue(all(len(message) <= limit for message in self.results[3].messages))
 
-    def test_file_write_failure_leaves_candidate_unacknowledged(self):
-        with patch.object(self.files, "append", side_effect=OSError("disk full")):
+    def test_journal_write_failure_leaves_candidate_unacknowledged(self):
+        with patch.object(self.worker._log, "append", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 self.send(1)
         self.assertEqual(self.input.acks, 0)
 
-    def test_file_read_failure_leaves_average_unacknowledged(self):
-        with patch.object(self.files, "read_raw", side_effect=OSError("read failed")):
+    def test_journal_write_failure_leaves_average_unacknowledged(self):
+        with patch.object(self.worker._log, "append", side_effect=OSError("disk full")):
             self.average(0, 1, pump=False)
             with self.assertRaises(OSError):
                 self.input.pump()
+        self.averages.pump()
         self.assertEqual(self.averages.acks, 0)
 
-    def test_publication_failure_leaves_direct_candidate_unacknowledged(self):
+    def test_pending_candidates_and_average_survive_a_restart_and_drain_again(self):
+        rows = self.send(2, 3, 4)
+        self.average(1, 1, pump=False)
+        self.input.pending.get_nowait()()
+        self.restart()
+        self.assertEqual(self.worker._clients["c1"].baseline, internal.FinalAverage(1, 1))
+        self.input.pump()
+        self.assertEqual(self.result_rows(), [list(row) for row in rows])
+
+    def test_crash_after_commit_before_ack_does_not_compare_the_redelivery_again(self):
+        self.average(0, 1)
+        message = internal.encode_candidates("c1", 3, [internal.CandidateArticle("u", 1)], "b0:t:c0")
+        with patch.object(self.worker, "_send_pending"):
+            with self.assertRaises(ConnectionError):
+                self.worker._on_message(message, Mock(side_effect=ConnectionError("channel lost")), noop)
+        self.restart()
+        first = list(self.results[3].messages)
+        self.input.deliver(self.worker, message)
+        self.assertEqual(self.input.acks, 1)
+        self.assertEqual(self.results[3].messages, first)
+        self.assertEqual([v["msg_id"] for v in self.results[3].decoded()], ["b0:t:c0:r0"])
+
+    def test_publication_failure_is_retried_with_the_same_body_after_restart(self):
         self.average(0, 1)
         output = OutputQueue()
-        self.worker._open_results_queue = lambda gateway: output
+        self.results[3] = output
         with patch.object(output, "send", side_effect=OSError("broker unavailable")):
             with self.assertRaises(OSError):
-                self.send(1)
-        self.assertEqual(self.input.acks, 0)
+                self.send(1, msg_id="b0:t:c0")
+        self.assertEqual(self.input.acks, 1)
+        self.restart()
+        [value] = self.results[3].decoded(internal.MsgType.RESULTS)
+        self.assertEqual(value["msg_id"], "b0:t:c0:r0")
 
-    def test_drain_publication_failure_preserves_file_and_average_delivery(self):
-        self.send(1)
-        output = OutputQueue()
-        self.worker._open_results_queue = lambda gateway: output
-        with patch.object(output, "send", side_effect=OSError("broker unavailable")):
-            self.average(0, 1, pump=False)
-            with self.assertRaises(OSError):
-                self.input.pump()
-        self.assertEqual(self.averages.acks, 0)
-        self.assertEqual(len(list(self.files.read("c1"))), 1)
-
-    def test_duplicate_average_after_completion_does_not_create_new_client_state(self):
+    def test_completed_client_is_finished_and_ignores_late_inputs_after_restart(self):
         self.average(0, 0)
         self.eof("text_processor_0", 0, 0, 0)
         self.eof("text_processor_1", 0, 0, 0)
+        self.assertEqual(list(JsonlRecoveryLog(self.directory.name).recover()), [("c1", None)])
+        self.restart()
         self.average(0, 0)
-        self.assertEqual(self.worker._baselines, {})
-        self.assertEqual(len(self.results[3].messages), 1)
+        self.send(5)
+        self.assertEqual(self.worker._clients, {})
+        self.assertEqual(self.results, {})
 
-    def test_stop_preserves_pending_file_and_leaves_average_unacknowledged(self):
+    def test_stop_leaves_average_unacknowledged(self):
         self.send(4)
         self.average(2, 1, pump=False)
-        self.input.pending.get_nowait()()
         self.worker.stop()
         self.input.pump()
         self.worker.close()
         self.assertTrue(self.input.stopped)
         self.assertEqual(self.averages.acks, 0)
-        self.assertEqual(len(list(self.files.read("c1"))), 1)
 
     def test_malformed_inputs_are_discarded(self):
         self.input.deliver(self.worker, b"invalid")
         self.worker._on_average_message(b"invalid", self.averages.ack, noop)
         self.assertEqual((self.input.acks, self.averages.acks), (1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

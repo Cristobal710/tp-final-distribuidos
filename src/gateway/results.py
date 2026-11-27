@@ -161,7 +161,7 @@ class Results:
                                  value["msg_id"])
                     ack()
                     return
-                if query in session.finished_queries and (query != 1 or kind == internal.MsgType.RESULTS):
+                if query in session.finished_queries and kind == internal.MsgType.RESULTS:
                     raise external.ProtocolError(f"Q{query} recibio datos despues de terminar")
                 tracker = session.trackers[query]
                 if kind == internal.MsgType.RESULTS:
@@ -178,7 +178,7 @@ class Results:
                 else:
                     tracker.add_late_eof(value)
                 if query in session.finished_queries and not tracker.is_complete(client_id):
-                    raise external.ProtocolError("Un EOF tardio cambio una Q1 ya terminada")
+                    raise external.ProtocolError(f"Un EOF tardio cambio una Q{query} ya terminada")
                 if query not in session.finished_queries and tracker.is_complete(client_id):
                     external.send_message(session.socket, external.MsgType.QUERY_DONE,
                                           external.serialize({"query": query}))

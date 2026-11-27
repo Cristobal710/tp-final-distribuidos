@@ -10,7 +10,7 @@ from classifier import classify
 from common.eof import UpstreamTracker
 from common.protocol import internal
 from common.protocol.articles import Article
-from common.storage import ClientFiles
+from common.storage import JsonlRecoveryLog
 from comparator import Comparator
 from q5_output import Q5Output
 from tests.q2_fakes import ConsumerQueue, GroupControl, OutputQueue, noop
@@ -60,12 +60,12 @@ def classifier_streams(client_id, gateway_id, articles, batch_size):
     batches = [articles[i:i + batch_size] for i in range(0, len(articles), batch_size)]
     streams = []
     for classifier in range(2):
-        mine = batches[classifier::2]
+        mine = list(range(classifier, len(batches), 2))
         stream = []
-        for batch in mine:
-            texts = classify(batch)[0]
+        for number in mine:
+            texts = classify(batches[number])[0]
             if texts:
-                stream.append(internal.encode_texts(client_id, gateway_id, texts))
+                stream.append(internal.encode_texts(client_id, gateway_id, texts, f"b{number}:t"))
         stream.append(internal.encode_eof(
             client_id, gateway_id, f"classifier_{classifier}", len(mine), len(batches), len(stream),
         ))
@@ -82,6 +82,15 @@ def interleave(streams, rng):
     return output
 
 
+def repeat_data(messages):
+    repeated = []
+    for message in messages:
+        repeated.append(message)
+        if internal.decode(message)[0] in (internal.MsgType.PARTIAL_AVERAGE, internal.MsgType.CANDIDATES):
+            repeated.append(message)
+    return repeated
+
+
 def delay_data(messages, kind):
     for i, message in enumerate(messages):
         if internal.decode(message)[0] == kind:
@@ -92,7 +101,8 @@ def delay_data(messages, kind):
 class Q5PipelineTest(unittest.TestCase):
 
     def run_pipeline(self, clients, processors=2, average_amount=2, comparator_amount=2,
-                     batch_size=2, seed=0, order="random", delay_text=False, delay_stats=False, delay_candidates=False):
+                     batch_size=2, seed=0, order="random", delay_text=False, delay_stats=False, delay_candidates=False,
+                     duplicate=False, restart_every=0):
         rng = random.Random(seed)
         average_queues = [OutputQueue() for _ in range(average_amount)]
         candidate_queues = [OutputQueue() for _ in range(comparator_amount)]
@@ -131,9 +141,11 @@ class Q5PipelineTest(unittest.TestCase):
             self.assertEqual(actual_words, expected_words)
 
         final_queues = [OutputQueue() for _ in range(comparator_amount)]
-        averages = [Average(i, ConsumerQueue(), final_queues, processors) for i in range(average_amount)]
         stats_inputs = [list(queue.messages) for queue in average_queues]
         candidate_inputs = [list(queue.messages) for queue in candidate_queues]
+        if duplicate:
+            stats_inputs = [repeat_data(messages) for messages in stats_inputs]
+            candidate_inputs = [repeat_data(messages) for messages in candidate_inputs]
         if delay_stats:
             for messages in stats_inputs:
                 delay_data(messages, internal.MsgType.PARTIAL_AVERAGE)
@@ -148,15 +160,38 @@ class Q5PipelineTest(unittest.TestCase):
             return results.setdefault(gateway_id, OutputQueue())
 
         with tempfile.TemporaryDirectory() as directory:
-            comparators = [
-                Comparator(i, ConsumerQueue(), ConsumerQueue(), ClientFiles(directory, f"comparator_{i}"),
-                           open_results, processors, 2, 1000, drain_rows=1)
-                for i in range(comparator_amount)
-            ]
+            root = Path(directory)
+
+            def make_average(i):
+                worker = Average(i, ConsumerQueue(), final_queues, processors, JsonlRecoveryLog(root / f"average_{i}"))
+                worker.recover()
+                return worker
+
+            def make_comparator(i):
+                worker = Comparator(i, ConsumerQueue(), ConsumerQueue(), open_results, processors, 2, 1000,
+                                    JsonlRecoveryLog(root / f"comparator_{i}"))
+                worker.recover()
+                return worker
+
+            averages = [make_average(i) for i in range(average_amount)]
+            comparators = [make_comparator(i) for i in range(comparator_amount)]
             positions = [0] * comparator_amount
             waiting = [False] * comparator_amount
+            step = 0
             try:
                 while True:
+                    step += 1
+                    if restart_every and step % restart_every == 0:
+                        if rng.random() < 0.5:
+                            i = rng.randrange(average_amount)
+                            averages[i] = make_average(i)
+                        else:
+                            i = rng.randrange(comparator_amount)
+                            comparators[i].close()
+                            comparators[i] = make_comparator(i)
+                            if waiting[i]:
+                                positions[i] -= 1
+                                waiting[i] = False
                     events = [("stats", i) for i, messages in enumerate(stats_inputs) if messages]
                     events += [("candidate", i) for i, messages in enumerate(candidate_inputs) if messages]
                     for i, worker in enumerate(comparators):
@@ -196,11 +231,10 @@ class Q5PipelineTest(unittest.TestCase):
                         comparators[i]._average_input.pending.get_nowait()()
 
                 self.assertFalse(any(waiting))
-                self.assertEqual(list(Path(directory).glob("*.jsonl")), [])
-                self.assertTrue(all(not worker._totals for worker in averages))
-                self.assertTrue(all(not worker._baselines and not worker._drains for worker in comparators))
+                self.assertEqual({path.name for path in root.glob("*/*.jsonl")} - {"finished_clients.jsonl"}, set())
+                self.assertTrue(all(not worker._clients for worker in averages + comparators))
                 for client, gateway, articles in clients:
-                    actual, eofs = [], []
+                    actual, eofs, delivered = [], {}, set()
                     tracker = UpstreamTracker(comparator_amount, check_total=False, check_received=True)
                     for message in results[gateway].messages:
                         kind, value = internal.decode(message)
@@ -208,11 +242,14 @@ class Q5PipelineTest(unittest.TestCase):
                             continue
                         self.assertEqual((value["gateway_id"], value["query"]), (gateway, 5))
                         if kind == internal.MsgType.RESULTS:
+                            if value["msg_id"] in delivered:
+                                continue
+                            delivered.add(value["msg_id"])
                             actual.extend(tuple(row) for row in value["rows"])
                             tracker.add_message(client)
                         elif kind == internal.MsgType.EOF:
                             self.assertEqual(value["processed"], value["total"])
-                            eofs.append(value)
+                            eofs[value["origin"]] = value
                             tracker.add_eof(value)
                     self.assertCountEqual(actual, oracle(articles))
                     self.assertEqual(len(eofs), comparator_amount)
@@ -268,3 +305,16 @@ class Q5PipelineTest(unittest.TestCase):
 
     def test_candidates_after_eofs_are_processed_before_completion(self):
         self.run_pipeline([("c1", 0, sample_articles())], delay_candidates=True)
+
+    def test_repeated_q5_inputs_do_not_change_the_result(self):
+        for seed in range(3):
+            with self.subTest(seed=seed):
+                self.run_pipeline([("a", 0, sample_articles() * 2), ("b", 7, sample_articles())],
+                                  2, 2, 3, seed=seed, duplicate=True)
+
+    def test_average_and_comparator_can_restart_at_any_point(self):
+        for restart_every in (1, 2, 3, 5):
+            for seed in range(3):
+                with self.subTest(restart_every=restart_every, seed=seed):
+                    self.run_pipeline([("a", 0, sample_articles() * 2), ("b", 7, sample_articles())],
+                                      2, 2, 3, seed=seed, restart_every=restart_every, duplicate=seed == 2)

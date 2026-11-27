@@ -403,6 +403,9 @@ services:
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/average_0:/data
 
   average_1:
     build:
@@ -418,6 +421,9 @@ services:
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/average_1:/data
 
   average_2:
     build:
@@ -433,6 +439,9 @@ services:
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/average_2:/data
 
   average_3:
     build:
@@ -448,6 +457,9 @@ services:
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/average_3:/data
 
   average_4:
     build:
@@ -463,6 +475,9 @@ services:
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/average_4:/data
 
   comparator_0:
     build:
@@ -477,6 +492,9 @@ services:
       HEARTBEAT_NAME: comparator_0
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/comparator_0:/data
 
   comparator_1:
     build:
@@ -491,6 +509,9 @@ services:
       HEARTBEAT_NAME: comparator_1
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/comparator_1:/data
 
   comparator_2:
     build:
@@ -505,6 +526,9 @@ services:
       HEARTBEAT_NAME: comparator_2
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/comparator_2:/data
 
   comparator_3:
     build:
@@ -519,6 +543,9 @@ services:
       HEARTBEAT_NAME: comparator_3
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/comparator_3:/data
 
   comparator_4:
     build:
@@ -533,6 +560,9 @@ services:
       HEARTBEAT_NAME: comparator_4
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
+      DATA_DIR: /data
+    volumes:
+      - ./.state/comparator_4:/data
 
   word_counter_0:
     build:

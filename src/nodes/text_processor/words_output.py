@@ -17,7 +17,7 @@ class WordsOutput:
 
     # Cuenta en cuantos articulos del batch aparece cada palabra y en que idiomas, y manda cada palabra a su shard
     # segun su hash. Devuelve cuantos mensajes le mando a cada cola.
-    def send_batch(self, client_id, gateway_id, texts):
+    def send_batch(self, client_id, gateway_id, texts, msg_id=None):
         counts = {}
         for text in texts:
             for word in set(text.words):

@@ -140,6 +140,28 @@ class ResultsDeliveryTest(unittest.TestCase):
         self.failed.assert_not_called()
         self.assertEqual(self.receiver.rows, {1: 0, 2: 2, 3: 1, 4: 1, 5: 0})
 
+    def test_q5_tolerates_repeated_results_and_eofs_after_it_finished(self):
+        self.receiver.start()
+        try:
+            self.results.finish_input("client")
+            result = internal.encode_results("client", 0, 5, [["recent", 12]], "b0:t:c0:r0")
+            self.deliver(result)
+            self.eof(5, "comparator_0", 1, 1, 1)
+            self.eof(5, "comparator_1", 0, 1, 0)
+            self.assertIn(5, self.session.finished_queries)
+            self.deliver(result)
+            self.eof(5, "comparator_0", 1, 1, 1)
+            for query, origins in ((1, 2), (2, 2), (3, 1), (4, 1)):
+                for origin in range(origins):
+                    self.eof(query, str(origin))
+            self.assertTrue(self.session.done.is_set())
+            self.assertFalse(self.session.failed)
+        finally:
+            self.gateway.close()
+        self.receiver.wait(2)
+        self.failed.assert_not_called()
+        self.assertEqual(self.receiver.rows, {1: 0, 2: 0, 3: 0, 4: 0, 5: 1})
+
     def test_unknown_session_is_not_delivered_to_another_client(self):
         self.deliver(internal.encode_results("other", 0, 1, [["wrong", 123]]))
         self.client.settimeout(0.02)

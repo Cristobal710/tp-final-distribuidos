@@ -202,16 +202,20 @@ def encode_q2_outcome(client_id, gateway_id, job_id, outcome, rows=(), reason=No
     return external.serialize(value)
 
 
-def encode_partial_average(client_id, gateway_id, partial_average):
-    return _encode_rows(MsgType.PARTIAL_AVERAGE, client_id, gateway_id, [partial_average])
+def encode_partial_average(client_id, gateway_id, partial_average, msg_id=None):
+    return _encode_rows(MsgType.PARTIAL_AVERAGE, client_id, gateway_id, [partial_average], _msg_id_field(msg_id))
 
 
-def encode_candidates(client_id, gateway_id, candidates):
-    return _encode_rows(MsgType.CANDIDATES, client_id, gateway_id, candidates)
+def encode_candidates(client_id, gateway_id, candidates, msg_id=None):
+    return _encode_rows(MsgType.CANDIDATES, client_id, gateway_id, candidates, _msg_id_field(msg_id))
 
 
-def encode_average(client_id, gateway_id, average):
-    return _encode_rows(MsgType.FINAL_AVERAGE, client_id, gateway_id, [average])
+def encode_average(client_id, gateway_id, average, msg_id=None):
+    return _encode_rows(MsgType.FINAL_AVERAGE, client_id, gateway_id, [average], _msg_id_field(msg_id))
+
+
+def _msg_id_field(msg_id):
+    return {} if msg_id is None else {"msg_id": external.serialize(msg_id)}
 
 
 # Arma el mensaje con un batch de resultados de una consulta.

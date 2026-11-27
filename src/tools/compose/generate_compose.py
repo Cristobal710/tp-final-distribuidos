@@ -110,10 +110,11 @@ def read_counts(path):
 
 
 def service(name, index, amounts, extra, counts):
-    if name in ("classifier", "filter_biography", "image_downloader"):
-        extra += ("      DATA_DIR: /data\n"
-                  "      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}\n"
-                  "    volumes:\n"
+    if name in ("classifier", "filter_biography", "image_downloader", "average", "comparator"):
+        extra += "      DATA_DIR: /data\n"
+        if name in ("classifier", "filter_biography", "image_downloader"):
+            extra += "      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}\n"
+        extra += ("    volumes:\n"
                   f"      - ./.state/{name}_{index}:/data\n")
         if name == "image_downloader":
             extra += "      - ./.cache/q2:/cache/q2\n"
