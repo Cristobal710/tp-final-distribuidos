@@ -128,6 +128,7 @@ def service(name, index, amounts, extra, counts):
             f"        condition: service_healthy\n"
             f"    environment:\n"
             f"      {name.upper()}_ID: {index}\n"
+            f"      HEARTBEAT_NAME: {name}_{index}\n"
             f"{variables}{extra}\n")
 
 

@@ -61,6 +61,13 @@ class GenerateComposeTest(unittest.TestCase):
             self.assertIn(f"./.state/classifier_{replica}:/data", compose)
         self.assertEqual(compose.count("      DATA_DIR: /data"), 7)
 
+    def test_every_node_knows_its_own_name_for_the_heartbeat(self):
+        compose = render(BASE)
+        names = re.findall(r"^    container_name: (.+)$", compose, re.MULTILINE)
+        nodes = [name for name in names if not name.startswith(("rabbitmq", "gateway", "monitor_", "client_",
+                                                                 "chaos_monkey"))]
+        self.assertEqual(re.findall(r"^      HEARTBEAT_NAME: (.+)$", compose, re.MULTILINE), nodes)
+
     def test_monitors_watch_every_node_and_can_restart_them(self):
         compose = render(BASE | {"MONITOR_AMOUNT": 3, "TOP20_AMOUNT": 2})
         self.assertIn("monitor_2", services_of(compose))

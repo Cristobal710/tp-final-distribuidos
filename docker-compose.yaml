@@ -44,6 +44,7 @@ services:
         condition: service_healthy
     environment:
       CLASSIFIER_ID: 0
+      HEARTBEAT_NAME: classifier_0
       CLASSIFIER_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -60,6 +61,7 @@ services:
         condition: service_healthy
     environment:
       CLASSIFIER_ID: 1
+      HEARTBEAT_NAME: classifier_1
       CLASSIFIER_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -76,6 +78,7 @@ services:
         condition: service_healthy
     environment:
       CLASSIFIER_ID: 2
+      HEARTBEAT_NAME: classifier_2
       CLASSIFIER_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -92,6 +95,7 @@ services:
         condition: service_healthy
     environment:
       CLASSIFIER_ID: 3
+      HEARTBEAT_NAME: classifier_3
       CLASSIFIER_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -108,6 +112,7 @@ services:
         condition: service_healthy
     environment:
       CLASSIFIER_ID: 4
+      HEARTBEAT_NAME: classifier_4
       CLASSIFIER_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -124,6 +129,7 @@ services:
         condition: service_healthy
     environment:
       FILTER_BIOGRAPHY_ID: 0
+      HEARTBEAT_NAME: filter_biography_0
       FILTER_BIOGRAPHY_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -140,6 +146,7 @@ services:
         condition: service_healthy
     environment:
       FILTER_BIOGRAPHY_ID: 1
+      HEARTBEAT_NAME: filter_biography_1
       FILTER_BIOGRAPHY_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -156,6 +163,7 @@ services:
         condition: service_healthy
     environment:
       FILTER_BIOGRAPHY_ID: 2
+      HEARTBEAT_NAME: filter_biography_2
       FILTER_BIOGRAPHY_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -172,6 +180,7 @@ services:
         condition: service_healthy
     environment:
       FILTER_BIOGRAPHY_ID: 3
+      HEARTBEAT_NAME: filter_biography_3
       FILTER_BIOGRAPHY_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -188,6 +197,7 @@ services:
         condition: service_healthy
     environment:
       FILTER_BIOGRAPHY_ID: 4
+      HEARTBEAT_NAME: filter_biography_4
       FILTER_BIOGRAPHY_AMOUNT: 5
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
@@ -204,6 +214,7 @@ services:
         condition: service_healthy
     environment:
       IMAGE_DOWNLOADER_ID: 0
+      HEARTBEAT_NAME: image_downloader_0
       IMAGE_DOWNLOADER_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
@@ -223,6 +234,7 @@ services:
         condition: service_healthy
     environment:
       IMAGE_DOWNLOADER_ID: 1
+      HEARTBEAT_NAME: image_downloader_1
       IMAGE_DOWNLOADER_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
@@ -242,6 +254,7 @@ services:
         condition: service_healthy
     environment:
       IMAGE_DOWNLOADER_ID: 2
+      HEARTBEAT_NAME: image_downloader_2
       IMAGE_DOWNLOADER_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
@@ -261,6 +274,7 @@ services:
         condition: service_healthy
     environment:
       IMAGE_DOWNLOADER_ID: 3
+      HEARTBEAT_NAME: image_downloader_3
       IMAGE_DOWNLOADER_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
@@ -280,6 +294,7 @@ services:
         condition: service_healthy
     environment:
       IMAGE_DOWNLOADER_ID: 4
+      HEARTBEAT_NAME: image_downloader_4
       IMAGE_DOWNLOADER_AMOUNT: 5
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
@@ -299,6 +314,7 @@ services:
         condition: service_healthy
     environment:
       TEXT_PROCESSOR_ID: 0
+      HEARTBEAT_NAME: text_processor_0
       TEXT_PROCESSOR_AMOUNT: 5
       CLASSIFIER_AMOUNT: 5
       WORD_COUNTER_AMOUNT: 5
@@ -315,6 +331,7 @@ services:
         condition: service_healthy
     environment:
       TEXT_PROCESSOR_ID: 1
+      HEARTBEAT_NAME: text_processor_1
       TEXT_PROCESSOR_AMOUNT: 5
       CLASSIFIER_AMOUNT: 5
       WORD_COUNTER_AMOUNT: 5
@@ -331,6 +348,7 @@ services:
         condition: service_healthy
     environment:
       TEXT_PROCESSOR_ID: 2
+      HEARTBEAT_NAME: text_processor_2
       TEXT_PROCESSOR_AMOUNT: 5
       CLASSIFIER_AMOUNT: 5
       WORD_COUNTER_AMOUNT: 5
@@ -347,6 +365,7 @@ services:
         condition: service_healthy
     environment:
       TEXT_PROCESSOR_ID: 3
+      HEARTBEAT_NAME: text_processor_3
       TEXT_PROCESSOR_AMOUNT: 5
       CLASSIFIER_AMOUNT: 5
       WORD_COUNTER_AMOUNT: 5
@@ -363,6 +382,7 @@ services:
         condition: service_healthy
     environment:
       TEXT_PROCESSOR_ID: 4
+      HEARTBEAT_NAME: text_processor_4
       TEXT_PROCESSOR_AMOUNT: 5
       CLASSIFIER_AMOUNT: 5
       WORD_COUNTER_AMOUNT: 5
@@ -379,6 +399,7 @@ services:
         condition: service_healthy
     environment:
       AVERAGE_ID: 0
+      HEARTBEAT_NAME: average_0
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
@@ -393,6 +414,7 @@ services:
         condition: service_healthy
     environment:
       AVERAGE_ID: 1
+      HEARTBEAT_NAME: average_1
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
@@ -407,6 +429,7 @@ services:
         condition: service_healthy
     environment:
       AVERAGE_ID: 2
+      HEARTBEAT_NAME: average_2
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
@@ -421,6 +444,7 @@ services:
         condition: service_healthy
     environment:
       AVERAGE_ID: 3
+      HEARTBEAT_NAME: average_3
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
@@ -435,6 +459,7 @@ services:
         condition: service_healthy
     environment:
       AVERAGE_ID: 4
+      HEARTBEAT_NAME: average_4
       AVERAGE_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
@@ -449,6 +474,7 @@ services:
         condition: service_healthy
     environment:
       COMPARATOR_ID: 0
+      HEARTBEAT_NAME: comparator_0
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
 
@@ -462,6 +488,7 @@ services:
         condition: service_healthy
     environment:
       COMPARATOR_ID: 1
+      HEARTBEAT_NAME: comparator_1
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
 
@@ -475,6 +502,7 @@ services:
         condition: service_healthy
     environment:
       COMPARATOR_ID: 2
+      HEARTBEAT_NAME: comparator_2
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
 
@@ -488,6 +516,7 @@ services:
         condition: service_healthy
     environment:
       COMPARATOR_ID: 3
+      HEARTBEAT_NAME: comparator_3
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
 
@@ -501,6 +530,7 @@ services:
         condition: service_healthy
     environment:
       COMPARATOR_ID: 4
+      HEARTBEAT_NAME: comparator_4
       COMPARATOR_AMOUNT: 5
       TEXT_PROCESSOR_AMOUNT: 5
 
@@ -514,6 +544,7 @@ services:
         condition: service_healthy
     environment:
       WORD_COUNTER_ID: 0
+      HEARTBEAT_NAME: word_counter_0
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
@@ -528,6 +559,7 @@ services:
         condition: service_healthy
     environment:
       WORD_COUNTER_ID: 1
+      HEARTBEAT_NAME: word_counter_1
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
@@ -542,6 +574,7 @@ services:
         condition: service_healthy
     environment:
       WORD_COUNTER_ID: 2
+      HEARTBEAT_NAME: word_counter_2
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
@@ -556,6 +589,7 @@ services:
         condition: service_healthy
     environment:
       WORD_COUNTER_ID: 3
+      HEARTBEAT_NAME: word_counter_3
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
@@ -570,6 +604,7 @@ services:
         condition: service_healthy
     environment:
       WORD_COUNTER_ID: 4
+      HEARTBEAT_NAME: word_counter_4
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
@@ -584,6 +619,7 @@ services:
         condition: service_healthy
     environment:
       JOIN_Q3_ID: 0
+      HEARTBEAT_NAME: join_q3_0
       WORD_COUNTER_AMOUNT: 5
 
   join_q3_1:
@@ -596,6 +632,7 @@ services:
         condition: service_healthy
     environment:
       JOIN_Q3_ID: 1
+      HEARTBEAT_NAME: join_q3_1
       WORD_COUNTER_AMOUNT: 5
 
   join_q3_2:
@@ -608,6 +645,7 @@ services:
         condition: service_healthy
     environment:
       JOIN_Q3_ID: 2
+      HEARTBEAT_NAME: join_q3_2
       WORD_COUNTER_AMOUNT: 5
 
   join_q3_3:
@@ -620,6 +658,7 @@ services:
         condition: service_healthy
     environment:
       JOIN_Q3_ID: 3
+      HEARTBEAT_NAME: join_q3_3
       WORD_COUNTER_AMOUNT: 5
 
   join_q3_4:
@@ -632,6 +671,7 @@ services:
         condition: service_healthy
     environment:
       JOIN_Q3_ID: 4
+      HEARTBEAT_NAME: join_q3_4
       WORD_COUNTER_AMOUNT: 5
 
   top20_0:
@@ -644,6 +684,7 @@ services:
         condition: service_healthy
     environment:
       TOP20_ID: 0
+      HEARTBEAT_NAME: top20_0
       WORD_COUNTER_AMOUNT: 5
 
   top20_1:
@@ -656,6 +697,7 @@ services:
         condition: service_healthy
     environment:
       TOP20_ID: 1
+      HEARTBEAT_NAME: top20_1
       WORD_COUNTER_AMOUNT: 5
 
   top20_2:
@@ -668,6 +710,7 @@ services:
         condition: service_healthy
     environment:
       TOP20_ID: 2
+      HEARTBEAT_NAME: top20_2
       WORD_COUNTER_AMOUNT: 5
 
   top20_3:
@@ -680,6 +723,7 @@ services:
         condition: service_healthy
     environment:
       TOP20_ID: 3
+      HEARTBEAT_NAME: top20_3
       WORD_COUNTER_AMOUNT: 5
 
   top20_4:
@@ -692,6 +736,7 @@ services:
         condition: service_healthy
     environment:
       TOP20_ID: 4
+      HEARTBEAT_NAME: top20_4
       WORD_COUNTER_AMOUNT: 5
 
   monitor_0:
