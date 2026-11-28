@@ -1,5 +1,4 @@
 import logging
-import math
 import os
 import signal
 import sys
@@ -8,13 +7,13 @@ from pathlib import Path
 
 from common.heartbeat import HeartbeatServer
 from common.heartbeat.heartbeat_server import OK, RECOVERING
-from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ, declare_control_queues
-from common.protocol.external import MAX_VALUE_SIZE
+from common.middleware import (MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ,
+                               MessageMiddlewareMarkerRabbitMQ, declare_control_queues)
 from common.publisher import ReconnectingPublisher
 from common.request_throttle import RequestThrottle
-from common.storage import JsonlRecoveryLog, PayloadStore
+from common.storage import JsonlRecoveryLog, ImageStore
+from cache_client import CacheClient
 from download import download_image
-from image_cache import ImageCache
 from image_downloader import ImageDownloader
 
 
@@ -23,44 +22,57 @@ def main():
     logging.getLogger("pika").setLevel(logging.WARNING)
     downloader_id = int(os.environ["IMAGE_DOWNLOADER_ID"])
     downloader_amount = int(os.environ["IMAGE_DOWNLOADER_AMOUNT"])
-    timeout = float(os.environ["DOWNLOAD_TIMEOUT_SECONDS"])
-    retry_delay = float(os.environ["DOWNLOAD_RETRY_SECONDS"])
-    max_result_bytes = int(os.environ["MAX_RESULT_BYTES"])
-    if (not 0 <= downloader_id < downloader_amount or not 0 < max_result_bytes <= MAX_VALUE_SIZE
-            or not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(retry_delay) or retry_delay < 0):
-        raise ValueError("Configuracion invalida del descargador")
-    heartbeat = HeartbeatServer(int(os.environ["HEARTBEAT_PORT"]))
+    if not 0 <= downloader_id < downloader_amount:
+        raise ValueError("Identidad invalida del descargador")
+    heartbeat = HeartbeatServer(int(os.environ.get("HEARTBEAT_PORT", "9000")))
     heartbeat.set_state(RECOVERING)
     heartbeat.start()
+    cache = None
     try:
-        host, exchange = os.environ["RABBITMQ_HOST"], os.environ["CONTROL_EXCHANGE"]
-        idle_seconds = float(os.environ["PUBLISHER_IDLE_SECONDS"])
+        host = os.environ["RABBITMQ_HOST"]
+        exchange = os.environ.get("CONTROL_EXCHANGE", "control_image_downloader")
+        idle_seconds = float(os.environ.get("PUBLISHER_IDLE_SECONDS", "30"))
         declare_control_queues(host, exchange, downloader_amount)
-        results_prefix = os.environ["RESULTS_QUEUE_PREFIX"]
-        cache_dir = os.environ.get("IMAGE_CACHE_DIR", "/cache/q2")
-        directory = Path(os.environ["DATA_DIR"])
+        results_prefix = os.environ.get("RESULTS_QUEUE_PREFIX", "resultados")
+        cache_queue = os.environ.get("Q2_CACHE_REQUEST_QUEUE", "q2_cache_requests")
+        marker_exchange = os.environ.get("Q2_RESULT_MARKER_EXCHANGE", "q2_result_markers")
+        directory = Path(os.environ.get("DATA_DIR", "/data"))
+        images = ImageStore(directory / "images")
+        cache_publisher = ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, cache_queue), idle_seconds)
+        cache = CacheClient(downloader_id, cache_publisher, images,
+                            port=int(os.environ.get("IMAGE_TRANSFER_PORT", "9100")),
+                            rpc_timeout=float(os.environ.get("CACHE_RPC_TIMEOUT_SECONDS", "5")),
+                            idle_timeout=float(os.environ.get("IMAGE_TRANSFER_IDLE_SECONDS", "30")))
 
         def open_results_queue(gateway_id):
             return ReconnectingPublisher(
                 lambda: MessageMiddlewareQueueRabbitMQ(host, f"{results_prefix}.{gateway_id}"), idle_seconds)
 
+        def open_marker_queue(gateway_id):
+            return ReconnectingPublisher(
+                lambda: MessageMiddlewareMarkerRabbitMQ(host, gateway_id, exchange_name=marker_exchange,
+                                                        results_prefix=results_prefix, cache_queue=cache_queue), idle_seconds)
+
         worker = ImageDownloader(
-            downloader_id, lambda: MessageMiddlewareQueueRabbitMQ(host, os.environ["IMAGES_QUEUE"]),
+            downloader_id, lambda: MessageMiddlewareQueueRabbitMQ(host, os.environ.get("IMAGES_QUEUE", "imagenes")),
             lambda: MessageMiddlewareExchangeRabbitMQ(host, exchange, [f"{exchange}.{downloader_id}"],
                                                       queue_name=f"{exchange}.{downloader_id}"),
             open_results_queue,
-            partial(download_image, timeout=timeout, retry_delay=retry_delay, max_bytes=max_result_bytes,
-                    throttle=RequestThrottle(float(os.environ.get("DOWNLOAD_INTERVAL_SECONDS", "0"))),
-                    cache=ImageCache(cache_dir) if cache_dir else None),
-            JsonlRecoveryLog(directory / "journal"), PayloadStore(directory / "payloads", max_result_bytes),
-            max_result_bytes=max_result_bytes, max_pending_batches=int(os.environ["MAX_PENDING_BATCHES"]),
-            max_pending_bytes=int(os.environ["OUTBOX_MAX_PENDING_BYTES"]),
-            status_retry_seconds=float(os.environ["Q2_STATUS_RETRY_SECONDS"]), results_prefix=results_prefix,
-            recovered=lambda: heartbeat.set_state(OK),
+            partial(download_image, connect_timeout=float(os.environ.get("HTTP_CONNECT_TIMEOUT_SECONDS", "10")),
+                    read_idle_timeout=float(os.environ.get("HTTP_READ_IDLE_TIMEOUT_SECONDS", "30")),
+                    throttle=RequestThrottle(float(os.environ.get("DOWNLOAD_INTERVAL_SECONDS", "0")))),
+            JsonlRecoveryLog(directory / "journal"), images,
+            cache=cache, open_marker_queue=open_marker_queue,
+            max_pending_batches=int(os.environ.get("MAX_PENDING_BATCHES", "2")),
+            chunk_bytes=int(os.environ.get("IMAGE_CHUNK_BYTES", "65536")),
+            results_prefix=results_prefix, recovered=lambda: heartbeat.set_state(OK),
         )
         signal.signal(signal.SIGTERM, lambda signum, frame: worker.stop())
+        signal.signal(signal.SIGINT, lambda signum, frame: worker.stop())
         worker.run()
     finally:
+        if cache is not None:
+            cache.close()
         heartbeat.stop()
     return 0
 

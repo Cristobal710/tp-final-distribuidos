@@ -1,5 +1,11 @@
+"""Isolated real-RabbitMQ/process recovery checks for the Q2 streaming path."""
+import argparse
+from collections import Counter
+import hashlib
 import json
 import os
+from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -8,56 +14,129 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import pika
 
-from common.middleware import MessageMiddlewareExchangeRabbitMQ, declare_control_queues
-from common.protocol import external, internal
-from common.publisher import ReconnectingPublisher
-from common.storage import JsonlRecoveryLog
-from completion_notifier import CompletionNotifier
+from common.election import UdpTransport
+from common.middleware import declare_control_queues, declare_q2_marker_routes
+from common.protocol import cache_protocol, internal, q2_stream
+from nodes.image_cache.cache_state import CacheStorage
+from monitor import Monitor
+from receiver import ResultReceiver
 from results import Results
-from tests.q2_fakes import image_request, noop, source_control
+from tests.q2_fakes import image_request, source_control
 
 ROOT = Path(__file__).resolve().parent.parent
+BLOCK = (b'q2-streamed-original-image\n' * 3000)[:65536]
+
+
+def pieces(size):
+    while size:
+        piece = BLOCK[:min(size, len(BLOCK))]
+        yield piece
+        size -= len(piece)
+
+
+def free_port(kind=socket.SOCK_STREAM):
+    with socket.socket(socket.AF_INET, kind) as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def check_marker_partial_rejection(connection):
+    """A confirmed body plus an observed END is insufficient for final publication."""
+    prefix = 'q2-reject-' + uuid.uuid4().hex
+    results_queue, cache_queue, exchange = (prefix + suffix for suffix in ('-results', '-cache', '-markers'))
+    routing_key = 'results.0'
+    channel = connection.channel()
+    declared = []
+    try:
+        channel.confirm_delivery()
+        # Use isolated raw declarations so the queue's test-only overflow
+        # arguments do not conflict with production topology declarations.
+        channel.exchange_declare(exchange, exchange_type='direct', durable=True)
+        channel.queue_declare(results_queue, durable=True,
+                              arguments={'x-max-length': 1, 'x-overflow': 'reject-publish'})
+        declared.append(results_queue)
+        channel.queue_declare(cache_queue, durable=True)
+        declared.append(cache_queue)
+        for queue_name in declared:
+            channel.queue_bind(queue_name, exchange, routing_key)
+        descriptor = q2_stream.make_descriptor(prefix, 0, 'b0:b:i0', 0, 'image', 'article',
+                                               size=1, sha256=hashlib.sha256(b'x').hexdigest())
+        begin = q2_stream.encode_frame('BEGIN', descriptor)
+        chunk = q2_stream.encode_frame('CHUNK', descriptor, b'x', 0)
+        end = q2_stream.encode_frame('END', descriptor)
+        properties = pika.BasicProperties(delivery_mode=2)
+        channel.basic_publish('', results_queue, begin, properties, mandatory=True)
+        assert channel.basic_get(results_queue, auto_ack=True)[2] == begin
+        # BEGIN has been staged by the gateway; the confirmed CHUNK fills its
+        # one-message queue. END will be rejected there but accepted by cache.
+        channel.basic_publish('', results_queue, chunk, properties, mandatory=True)
+        try:
+            channel.basic_publish(exchange, routing_key, end, properties, mandatory=True)
+        except pika.exceptions.NackError:
+            pass
+        else:
+            raise AssertionError('END was confirmed despite a rejecting result destination')
+        delivery, _, copied_end = channel.basic_get(cache_queue, auto_ack=False)
+        assert delivery is not None and copied_end == end, 'Cache did not receive its END copy'
+        with tempfile.TemporaryDirectory() as directory:
+            CacheStorage.initialize(directory)
+            storage = CacheStorage(directory)
+            assert storage.acquire()
+            try:
+                state = storage.recover()
+                request = cache_protocol.request('SET', 'JOB', prefix, 'b0:b:i0', 0, action='REGISTER',
+                                                 job=dict(name='image', article_url='article', image_url='https://image'))
+                state.register(request)
+                state.observe(q2_stream.decode_frame(copied_end)[1], gateway_ids={0})
+                channel.basic_ack(delivery.delivery_tag)
+                recovered = storage.recover().status(request)
+                assert recovered['publication_state'] == 'BODY_PUBLISHED', recovered
+                assert recovered['evidence'] == q2_stream.publication_evidence(descriptor)
+            finally:
+                storage.release()
+        assert channel.basic_get(results_queue, auto_ack=True)[2] == chunk
+        assert channel.basic_get(results_queue, auto_ack=True)[0] is None, 'Rejected END reached results'
+    finally:
+        if channel.is_open:
+            for queue_name in declared:
+                channel.queue_delete(queue_name)
+            channel.exchange_delete(exchange)
+            channel.close()
 
 
 class Scenario:
-    def __init__(self, host, connection, node, phase, *, skip=False, mid_http=False):
-        self.host, self.connection = host, connection
+    def __init__(self, host, connection, label, *, size=131089, jobs=1):
+        self.host, self.connection, self.label = host, connection, label
         self.channel = connection.channel()
         self.channel.confirm_delivery()
-        self.prefix = "q2-" + uuid.uuid4().hex
-        self.client = self.prefix
+        self.prefix = 'q2-' + uuid.uuid4().hex
+        self.client, self.jobs = self.prefix, jobs
         self.temporary = tempfile.TemporaryDirectory()
         self.directory = Path(self.temporary.name)
-        self.node, self.phase = node, phase
-        self.processes = []
-        self.heartbeat_ports = {}
-        self.inputs = dict(filter_biography=self.prefix + "-bio", image_downloader=self.prefix + "-images")
-        self.exchanges = {group: self.prefix + "-" + group for group in self.inputs}
-        self.results_prefix = self.prefix + "-results"
-        for queue in (*self.inputs.values(), self.results_prefix + ".0"):
-            self.channel.queue_declare(queue=queue, durable=True)
-        for exchange in self.exchanges.values():
-            declare_control_queues(host, exchange, 1)
-        routes = {f"{exchange}.0": ReconnectingPublisher(
-            lambda exchange=exchange: MessageMiddlewareExchangeRabbitMQ(host, exchange, [exchange + ".0"]))
-            for exchange in self.exchanges.values()}
-        self.notifier = CompletionNotifier(0, routes, retry_seconds=0.05,
-                                           downloader_exchange=self.exchanges["image_downloader"])
-        self.notifier.start()
-        self.gateway = Results(lambda: None, {q: 1 for q in range(1, 6)}, self.notifier)
-        self.left, self.right = socket.socketpair()
-        self.right.settimeout(0.2)
-        self.session = self.gateway.register(self.client, self.left)
-        self.gateway.finish_input(self.client, 1)
-        self.status_calls, self.outcome_bodies, self.frames, self.http_calls = [], [], [], []
-        self.reader_stop = threading.Event()
-        self.http_entered, self.http_release = threading.Event(), threading.Event()
-        self.reader = threading.Thread(target=self.read_frames)
-        self.reader.start()
+        self.volume = self.directory / 'cache'
+        CacheStorage.initialize(self.volume)
+        self.input_queue, self.cache_queue = self.prefix + '-images', self.prefix + '-cache'
+        self.controls, self.marker = self.prefix + '-controls', self.prefix + '-markers'
+        self.results_prefix = self.prefix + '-results'
+        self.results_queue = self.results_prefix + '.0'
+        for queue_name in (self.input_queue, self.cache_queue, self.results_queue):
+            self.channel.queue_declare(queue_name, durable=True)
+        declare_control_queues(host, self.controls, 1)
+        declare_q2_marker_routes(host, [0], exchange_name=self.marker,
+                                results_prefix=self.results_prefix, cache_queue=self.cache_queue)
+        self.heartbeat_port = free_port(socket.SOCK_DGRAM)
+        self.election_port = free_port(socket.SOCK_DGRAM)
+        self.transfer_port = free_port()
+        self.processes, self.current = [], {}
+        self.http_calls, self.observed = [], Counter()
+        self.size = size
+        digest = hashlib.sha256()
+        for piece in pieces(size):
+            digest.update(piece)
+        self.digest = digest.hexdigest()
         scenario = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -65,254 +144,268 @@ class Scenario:
                 pass
 
             def do_GET(self):
-                scenario.http_calls.append(dict(path=self.path, range=self.headers.get("Range")))
-                body = b"original-image-bytes"
-                self.send_response(404 if skip else 200)
-                self.send_header("Content-Type", "image/png")
-                self.send_header("Content-Length", str(len(body)))
+                scenario.http_calls.append(self.path)
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/png')
+                self.send_header('Content-Length', str(scenario.size))
                 self.end_headers()
                 try:
-                    if mid_http and len(scenario.http_calls) == 1:
-                        self.wfile.write(body[:4])
-                        self.wfile.flush()
-                        scenario.http_entered.set()
-                        scenario.http_release.wait(15)
-                        self.wfile.write(body[4:])
-                    else:
-                        self.wfile.write(body)
+                    for piece in pieces(scenario.size):
+                        self.wfile.write(piece)
                 except (OSError, ConnectionError):
                     pass
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.http_thread = threading.Thread(target=self.server.serve_forever)
         self.http_thread.start()
-        self.url = f"http://127.0.0.1:{self.server.server_port}/image"
-        self.skip = skip
-        self.mid_http = mid_http
+        self.url = f'http://127.0.0.1:{self.server.server_port}/image'
+        self.gateway = Results(lambda: None, {query: 1 for query in range(1, 6)},
+                               spool_directory=str(self.directory / 'gateway'))
+        self.left, self.right = socket.socketpair()
+        self.session = self.gateway.register(self.client, self.left)
+        self.gateway.finish_input(self.client, 1)
+        self.receiver = ResultReceiver(self.right, self.directory / 'client', lambda: None)
+        self.receiver.start()
+        self.send(self.results_queue, internal.encode_q2_manifest(self.client, 0, 'b0:b', jobs))
+        self.send(self.results_queue, source_control(self.client))
 
-    def read_frames(self):
-        while not self.reader_stop.is_set():
-            try:
-                self.frames.append(external.receive_message(self.right))
-            except socket.timeout:
-                continue
-            except (OSError, ConnectionError):
-                return
+    def environment(self, node, phase):
+        return dict(os.environ,
+                    PYTHONPATH=os.pathsep.join((str(ROOT / 'tests/q2_recovery'), str(ROOT / 'src'),
+                                               str(ROOT / 'src/nodes/image_downloader'))),
+                    RABBITMQ_HOST=self.host, CONTROL_EXCHANGE=self.controls,
+                    RESULTS_QUEUE_PREFIX=self.results_prefix, IMAGES_QUEUE=self.input_queue,
+                    Q2_CACHE_REQUEST_QUEUE=self.cache_queue, Q2_RESULT_MARKER_EXCHANGE=self.marker,
+                    CACHE_DATA_DIR=str(self.volume), CACHE_REQUIRE_MOUNT='0',
+                    IMAGE_CACHE_ID=node.rsplit('_', 1)[-1] if node.startswith('image_cache_') else '0',
+                    IMAGE_CACHE_AMOUNT='2', IMAGE_DOWNLOADER_ID='0', IMAGE_DOWNLOADER_AMOUNT='1',
+                    DATA_DIR=str(self.directory / 'downloader'), GATEWAY_IDS='0',
+                    HEARTBEAT_PORT=str(self.heartbeat_port), CACHE_ELECTION_PORT=str(self.election_port),
+                    IMAGE_TRANSFER_PORT=str(self.transfer_port), IMAGE_TRANSFER_IDLE_SECONDS='5',
+                    CACHE_RPC_TIMEOUT_SECONDS='1', PING_INTERVAL_SECONDS='0.1',
+                    MISSED_PINGS='3', ELECTION_TIMEOUT_SECONDS='0.2',
+                    HTTP_CONNECT_TIMEOUT_SECONDS='2', HTTP_READ_IDLE_TIMEOUT_SECONDS='5',
+                    CACHE_WATCHDOG_SECONDS='60', DOWNLOAD_INTERVAL_SECONDS='0',
+                    PUBLISHER_IDLE_SECONDS='2', IMAGE_CHUNK_BYTES='65536',
+                    Q2_TEST_NODE=node, Q2_CRASH_PHASE=phase,
+                    Q2_CRASH_MARKER=str(self.directory / (node + '.barrier')),
+                    Q2_CRASH_TRACE=str(self.directory / (node + '.trace')))
 
-    def start(self, group, crash=False):
-        state = self.directory / group
-        state.mkdir(exist_ok=True)
-        marker = self.directory / "barrier"
-        marker.unlink(missing_ok=True)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.bind(("127.0.0.1", 0))
-            heartbeat_port = probe.getsockname()[1]
-        self.heartbeat_ports[group] = heartbeat_port
-        env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(ROOT / "tests/q2_recovery"), str(ROOT / "src"),
-                                                          str(ROOT / "src/nodes" / group))),
-                   RABBITMQ_HOST=self.host, CONTROL_EXCHANGE=self.exchanges[group],
-                   RESULTS_QUEUE_PREFIX=self.results_prefix, DATA_DIR=str(state), HEARTBEAT_PORT=str(heartbeat_port),
-                   PUBLISHER_IDLE_SECONDS="2", OUTBOX_MAX_PENDING_BYTES="67108864",
-                   BIO_QUEUE=self.inputs["filter_biography"], IMAGES_QUEUE=self.inputs["image_downloader"],
-                   FILTER_BIOGRAPHY_ID="0", FILTER_BIOGRAPHY_AMOUNT="1", MAX_BATCH_ROWS="200", MAX_BATCH_BYTES="1048576",
-                   IMAGE_DOWNLOADER_ID="0", IMAGE_DOWNLOADER_AMOUNT="1", MAX_RESULT_BYTES="67108864",
-                   MAX_PENDING_BATCHES="2", Q2_STATUS_RETRY_SECONDS="0.1", DOWNLOAD_TIMEOUT_SECONDS="2",
-                   DOWNLOAD_RETRY_SECONDS="0.01", IMAGE_CACHE_DIR=str(self.directory / "cache"),
-                   Q2_CRASH_NODE=group, Q2_CRASH_PHASE=self.phase if crash else "",
-                   Q2_CRASH_MARKER=str(marker), Q2_CRASH_TRACE=str(self.directory / (group + ".trace")))
-        output = (self.directory / (group + ".log")).open("ab")
-        process = subprocess.Popen([sys.executable, str(ROOT / "src/nodes" / group / "main.py")],
-                                   env=env, stdout=output, stderr=output)
-        output.close()
+    def start(self, node, phase=''):
+        (self.directory / (node + '.barrier')).unlink(missing_ok=True)
+        arguments = ([sys.executable, '-m', 'nodes.image_cache.main'] if node.startswith('image_cache_')
+                     else [sys.executable, str(ROOT / 'src/nodes/image_downloader/main.py')])
+        with (self.directory / (node + '.log')).open('ab') as output:
+            process = subprocess.Popen(arguments, env=self.environment(node, phase), stdout=output, stderr=output)
         self.processes.append(process)
+        self.current[node] = process
         return process
 
-    def send(self, queue, body):
-        self.channel.basic_publish("", queue, body, pika.BasicProperties(delivery_mode=2), mandatory=True)
+    def start_group(self, *, cache_phase='', downloader_phase=''):
+        self.start('image_cache_0')
+        self.start('image_cache_1', cache_phase)
+        self.wait(lambda: self.healthy('image_cache_1'), timeout=20)
+        self.start('image_downloader_0', downloader_phase)
+
+    def healthy(self, node):
+        address = '127.0.0.' + str(2 + int(node.rsplit('_', 1)[1]))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.settimeout(0.05)
+            probe.sendto(b'PING recovery-check', (address, self.heartbeat_port))
+            try:
+                return probe.recvfrom(1024)[0] == b'PONG recovery-check ok'
+            except socket.timeout:
+                return False
+
+    def send(self, queue_name, body):
+        self.channel.basic_publish('', queue_name, body, pika.BasicProperties(delivery_mode=2), mandatory=True)
+
+    def submit(self, position=0):
+        self.send(self.input_queue, image_request(self.client, positions=(position,), part=position, url=self.url))
 
     def pump(self):
-        method, _, body = self.channel.basic_get(self.results_prefix + ".0", auto_ack=False)
-        if method is not None:
-            kind, value = internal.decode(body)
-            if kind == internal.MsgType.Q2_STATUS_REQUEST:
-                self.status_calls.append(value)
-            elif kind == internal.MsgType.RESULTS:
-                self.outcome_bodies.append(body)
-            self.gateway._on_message(body, lambda: self.channel.basic_ack(method.delivery_tag), noop)
-            assert not self.session.failed, "Gateway rejected recovery output"
-        else:
+        method, _, body = self.channel.basic_get(self.results_queue, auto_ack=False)
+        if method is None:
             self.connection.sleep(0.01)
+            return
+        if q2_stream.is_frame(body):
+            kind, descriptor, _, _ = q2_stream.decode_frame(body)
+            self.observed[(descriptor['job_id'], kind)] += 1
+        self.gateway._on_message(body, lambda: self.channel.basic_ack(method.delivery_tag),
+                                 lambda: self.channel.basic_nack(method.delivery_tag, requeue=True))
+        assert not self.session.failed, 'Gateway rejected output'
+        if self.receiver.error is not None:
+            raise self.receiver.error
 
-    def wait(self, predicate, timeout=20):
+    def wait(self, predicate, timeout=30):
         deadline = time.monotonic() + timeout
         while not predicate():
             self.pump()
             for process in self.processes:
-                if process.poll() is not None and process.returncode != -9:
-                    raise AssertionError(f"Worker exited: {process.returncode}")
+                if process.poll() not in (None, 0, -signal.SIGKILL):
+                    raise AssertionError(f'Worker exited with {process.returncode}: {self.label}')
             if time.monotonic() >= deadline:
-                raise AssertionError(f"Timed out: {self.node} {self.phase}")
+                raise TimeoutError(f'{self.label}: condition not reached')
 
-    def trace(self, group):
-        path = self.directory / (group + ".trace")
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    def trace(self, node):
+        path = self.directory / (node + '.trace')
+        if not path.exists():
+            return []
+        lines = path.read_text().splitlines()
+        result = []
+        for line in lines:
+            try:
+                result.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass  # a concurrently appended last line is checked next time
+        return result
 
-    def run(self):
-        if self.node == "filter_biography":
-            victim = self.start("filter_biography", crash=True)
-        else:
-            self.start("filter_biography")
-            victim = self.start("image_downloader", crash=True)
-        self.send(self.inputs["filter_biography"], internal.encode_bios(
-            self.client, 0, [internal.Bio("Person", "article", "Biography", self.url)], "b0:b"))
-        self.send(self.inputs["filter_biography"], source_control(self.client))
-        self.wait(lambda: self.http_entered.is_set() if self.mid_http else (self.directory / "barrier").exists())
-        if self.phase == "before_job":
-            self.wait(lambda: any(event["event"] == "ack" for event in self.trace("image_downloader")))
-        victim.kill()
-        assert victim.wait(timeout=5) == -9
-        self.http_release.set()
-        before_http, before_status = len(self.http_calls), len(self.status_calls)
-        self.start(self.node)
-        if self.node == "filter_biography":
-            self.start("image_downloader")
-        self.wait(lambda: 2 in self.session.finished_queries)
-        self.wait(lambda: any(event.get("record") == "OUTPUT_CONFIRMED" for event in self.trace("image_downloader")))
-        self.wait(lambda: any(kind == external.MsgType.QUERY_DONE for kind, value in self.frames))
-        rows = [row for kind, value in self.frames if kind == external.MsgType.RESULTS for row in value["rows"]]
-        assert rows == ([] if self.skip else [["Person", "article", list(b"original-image-bytes")]]), rows
-        saved_phases = {"after_IMAGE_COMPLETED", "before_OUTPUT_CONFIRMED", "after_OUTPUT_CONFIRMED"}
-        if self.node == "image_downloader" and self.phase in saved_phases:
-            assert len(self.http_calls) == before_http, "Saved outcome downloaded again"
-            assert len(self.status_calls) == before_status, "Saved outcome performed status lookup"
-            if self.outcome_bodies:
-                assert len(set(self.outcome_bodies)) == 1, "Saved bytes changed"
-        elif self.node == "image_downloader" and self.phase != "before_INPUT_ACCEPTED":
-            assert len(self.status_calls) > before_status, "Unfinished job did not query gateway"
-        assert all(call["range"] is None for call in self.http_calls), self.http_calls
-        self.notifier.submit(self.client)
-        def cleaned():
-            for group in self.inputs:
-                directory = self.directory / group
-                if group == "image_downloader":
-                    directory /= "journal"
-                if not (directory / "finished_clients.jsonl").exists():
-                    return False
-            return True
-        self.wait(cleaned)
-        for process in self.processes:
-            if process.poll() is None:
-                process.terminate()
-                assert process.wait(timeout=10) == 0
-        for group in self.inputs:
-            directory = self.directory / group
-            if group == "image_downloader":
-                directory /= "journal"
-            assert list(JsonlRecoveryLog(directory).recover()) == [(self.client, None)]
-        print(f"PASS SIGKILL: {self.node} {self.phase}; HTTP={len(self.http_calls)} status={len(self.status_calls)} rows={len(rows)}", flush=True)
+    def committed(self, record, job='b0:b:i0'):
+        return any(item.get('record') == record and item.get('job_id') == job
+                   for node in ('image_cache_0', 'image_cache_1', 'image_downloader_0')
+                   for item in self.trace(node))
 
-    def run_capacity(self):
-        self.phase = "before_job"
-        victim = self.start("image_downloader", crash=True)
-        for index in range(3):
-            self.send(self.inputs["image_downloader"], image_request(self.client, bio=f"b{index}:b", url=self.url))
-        self.wait(lambda: (self.directory / "barrier").exists())
-        self.wait(lambda: sum(event["event"] == "ack" for event in self.trace("image_downloader")) == 2)
-        state = self.channel.queue_declare(self.inputs["image_downloader"], passive=True).method
-        assert state.message_count == 1 and state.consumer_count == 0, (state.message_count, state.consumer_count)
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.settimeout(2)
-            probe.sendto(b"PING capacity", ("127.0.0.1", self.heartbeat_ports["image_downloader"]))
-            assert probe.recvfrom(1024)[0] == b"PONG capacity ok"
-        self.notifier.submit(self.client)
-        self.wait(lambda: any(event.get("record") == "CLIENT_DONE" for event in self.trace("image_downloader")))
-        assert not self.http_calls
-        victim.kill()
-        assert victim.wait(timeout=5) == -9
-        process = self.start("image_downloader")
-        state_path = self.directory / "image_downloader/journal/finished_clients.jsonl"
-        self.wait(state_path.exists)
-        self.wait(lambda: self.channel.queue_declare(self.inputs["image_downloader"], passive=True).method.message_count == 0)
-        process.terminate()
-        assert process.wait(timeout=10) == 0
-        assert not self.http_calls
-        print("PASS capacity: two durable requests, paused subscription, heartbeat/control, CLIENT_DONE replay", flush=True)
+    def published_chunks(self):
+        return sum(item.get('event') == 'publish' and item.get('kind') == 'CHUNK'
+                   for item in self.trace('image_downloader_0'))
 
-    def run_resolution_crash(self):
-        self.phase = "after_INPUT_ACCEPTED"
-        victim = self.start("image_downloader", crash=True)
-        self.send(self.inputs["image_downloader"], image_request(self.client, url=self.url))
-        self.wait(lambda: (self.directory / "barrier").exists())
-        victim.kill()
-        assert victim.wait(timeout=5) == -9
-        winning = internal.encode_q2_outcome(self.client, 0, "b0:b:i0", "skip", reason="other_replica")
-        self.gateway._on_message(winning, noop, noop)
-        self.phase = "before_JOB_RESOLVED"
-        victim = self.start("image_downloader", crash=True)
-        self.wait(lambda: (self.directory / "barrier").exists())
-        assert len(self.status_calls) >= 1 and not self.http_calls
-        victim.kill()
-        assert victim.wait(timeout=5) == -9
-        before = len(self.status_calls)
-        process = self.start("image_downloader")
-        self.wait(lambda: any(event.get("record") == "JOB_RESOLVED" for event in self.trace("image_downloader")))
-        assert len(self.status_calls) > before and not self.http_calls and not self.outcome_bodies
-        self.notifier.submit(self.client)
-        self.wait((self.directory / "image_downloader/journal/finished_clients.jsonl").exists)
-        process.terminate()
-        assert process.wait(timeout=10) == 0
-        print("PASS SIGKILL: status observed before JOB_RESOLVED; repeated lookup; zero HTTP or outputs", flush=True)
+    def kill(self, node):
+        process = self.current[node]
+        process.kill()
+        assert process.wait(timeout=5) == -signal.SIGKILL
+
+    def complete(self, rows=None):
+        rows = self.jobs if rows is None else rows
+        self.wait(lambda: self.receiver.rows[2] == rows, timeout=180 if self.size > 64 * 1024 * 1024 else 30)
+        self.wait(lambda: self.committed('CACHE_PUBLICATION_CONFIRMED', f'b0:b:i{rows - 1}'))
+        if rows == self.jobs:
+            self.wait(lambda: 2 in self.receiver.finished_queries)
+        path = self.directory / 'client/images' / (self.digest + '.png')
+        digest = hashlib.sha256()
+        with path.open('rb') as source:
+            while chunk := source.read(65536):
+                digest.update(chunk)
+        assert path.stat().st_size == self.size and digest.hexdigest() == self.digest
+        assert len(self.http_calls) == 1, ('Unexpected Wikimedia re-fetch', self.http_calls)
+        assert not list((self.directory / 'client/images').glob('*.part'))
+        return path
+
+    def cache_crash(self, phase):
+        self.start_group(cache_phase=phase)
+        self.submit()
+        self.wait(lambda: (self.directory / 'image_cache_1.barrier').exists())
+        self.kill('image_cache_1')
+        self.complete()
+        assert self.healthy('image_cache_0'), 'Successor did not take ownership'
+
+    def hit_crash(self):
+        self.start_group()
+        self.submit()
+        self.complete(rows=1)
+        self.current['image_cache_1'].terminate()
+        assert self.current['image_cache_1'].wait(timeout=10) == 0
+        self.start('image_cache_1', 'cache_get_stream')
+        self.wait(lambda: self.healthy('image_cache_1'))
+        self.submit(1)
+        self.wait(lambda: (self.directory / 'image_cache_1.barrier').exists())
+        self.kill('image_cache_1')
+        self.complete()
+
+    def marker_crash(self):
+        self.start_group(downloader_phase='before_OUTPUT_PUBLISHED')
+        self.submit()
+        self.wait(lambda: (self.directory / 'image_downloader_0.barrier').exists()
+                  and self.committed('BODY_PUBLISHED'))
+        chunks = self.published_chunks()
+        assert chunks > 0
+        self.kill('image_downloader_0')
+        self.start('image_downloader_0')
+        self.complete()
+        assert self.published_chunks() == chunks, 'Body was resent despite durable marker evidence'
+        assert sum(item.get('kind') == 'END' for item in self.trace('image_downloader_0')) == 2
+
+    def stopped_leader(self):
+        self.start_group()
+        self.submit()
+        self.complete(rows=1)
+        victim = self.current['image_cache_1']
+        victim.send_signal(signal.SIGSTOP)
+        contender = CacheStorage(self.volume)
+        assert not contender.acquire(), 'SIGSTOP must not release the storage lock'
+        self.submit(1)
+        restarted = threading.Event()
+        transport = UdpTransport(self.heartbeat_port, host='127.0.0.20',
+                                 resolve=lambda name: '127.0.0.3')
+
+        def restart(name):
+            if victim.poll() is None:
+                self.kill('image_cache_1')
+                restarted.set()
+
+        monitor = Monitor(0, ['monitor_0'], ['image_cache_1'], transport, restart,
+                          ping_interval=0.1, missed_pings=3, grace_seconds=0, election_timeout=0.2)
+        thread = threading.Thread(target=monitor.run)
+        thread.start()
+        try:
+            self.wait(restarted.is_set)
+            self.complete()
+        finally:
+            monitor.stop()
+            thread.join(3)
+            transport.close()
 
     def close(self):
-        self.http_release.set()
         for process in self.processes:
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
-        self.notifier.close()
-        self.reader_stop.set()
+        self.gateway.close()
         self.left.close()
         self.right.close()
-        self.reader.join(3)
+        self.receiver.join(5)
         self.server.shutdown()
         self.server.server_close()
         self.http_thread.join(3)
-        for queue in (*self.inputs.values(), self.results_prefix + ".0", *(exchange + ".0" for exchange in self.exchanges.values())):
-            self.channel.queue_delete(queue)
-        for exchange in self.exchanges.values():
+        for queue_name in (self.input_queue, self.cache_queue, self.results_queue, self.controls + '.0'):
+            self.channel.queue_delete(queue_name)
+        for exchange in (self.controls, self.marker):
             self.channel.exchange_delete(exchange)
         self.channel.close()
         self.temporary.cleanup()
 
 
 def main():
-    host = os.environ["RABBITMQ_TEST_HOST"]
-    connection = pika.BlockingConnection(pika.ConnectionParameters(host=host, heartbeat=60))
-    cases = [("filter_biography", "after_INPUT_COMMITTED", {}),
-             ("filter_biography", "after_OUTPUT_CONFIRMED", {})]
-    cases += [("image_downloader", phase, {}) for phase in (
-        "before_INPUT_ACCEPTED", "after_INPUT_ACCEPTED", "before_job", "after_cache", "after_payload",
-        "after_IMAGE_COMPLETED", "before_OUTPUT_CONFIRMED", "after_OUTPUT_CONFIRMED")]
-    cases += [("image_downloader", "mid_http", dict(mid_http=True)),
-              ("image_downloader", "after_IMAGE_COMPLETED", dict(skip=True))]
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--skip-large', action='store_true')
+    parser.add_argument('--marker-only', action='store_true', help='check partial END routing rejection only')
+    arguments = parser.parse_args()
+    host = os.environ['RABBITMQ_TEST_HOST']
+    connection = pika.BlockingConnection(pika.ConnectionParameters(host=host, heartbeat=60,
+                                                                    blocked_connection_timeout=30))
+    cases = [
+        ('cache SET interrupted', {}, lambda scenario: scenario.cache_crash('cache_set_stream')),
+        ('cache rename before commit', {}, lambda scenario: scenario.cache_crash('before_BLOB_COMMITTED')),
+        ('cache commit before reply', {}, lambda scenario: scenario.cache_crash('after_BLOB_COMMITTED')),
+        ('cache HIT interrupted', {'jobs': 2}, lambda scenario: scenario.hit_crash()),
+        ('body marker END-only recovery', {}, lambda scenario: scenario.marker_crash()),
+        ('SIGSTOP supervisor releases lock', {'jobs': 2}, lambda scenario: scenario.stopped_leader()),
+    ]
+    if not arguments.skip_large:
+        cases.append(('image larger than 64 MiB', {'size': 66 * 1024 * 1024 + 17},
+                      lambda scenario: (scenario.start_group(), scenario.submit(), scenario.complete())))
     try:
-        for node, phase, options in cases:
-            scenario = Scenario(host, connection, node, phase, **options)
+        check_marker_partial_rejection(connection)
+        print('PASS END destination rejected: publisher=NACK cache=BODY_PUBLISHED', flush=True)
+        if arguments.marker_only:
+            return
+        for label, options, run in cases:
+            scenario = Scenario(host, connection, label, **options)
             try:
-                scenario.run()
+                run(scenario)
+                print(f'PASS {label}: HTTP={len(scenario.http_calls)} rows={scenario.receiver.rows[2]}', flush=True)
             except Exception:
-                for path in scenario.directory.glob("*.log"):
-                    print(path.name + "\n" + path.read_text(), flush=True)
-                raise
-            finally:
-                scenario.close()
-        for method in ("run_capacity", "run_resolution_crash"):
-            scenario = Scenario(host, connection, "image_downloader", "")
-            try:
-                getattr(scenario, method)()
-            except Exception:
-                for path in scenario.directory.glob("*.log"):
-                    print(path.name + "\n" + path.read_text(), flush=True)
+                for path in scenario.directory.glob('*.log'):
+                    print(path.name + '\n' + path.read_text(), flush=True)
                 raise
             finally:
                 scenario.close()
@@ -320,5 +413,5 @@ def main():
         connection.close()
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

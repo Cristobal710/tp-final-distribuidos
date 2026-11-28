@@ -48,12 +48,18 @@ class GenerateComposeTest(unittest.TestCase):
         self.assertIn("word_counter_0", services)
         self.assertNotIn("word_counter_1", services)
 
-    def test_image_downloaders_keep_their_cache(self):
-        compose = render(BASE | {"IMAGE_DOWNLOADER_AMOUNT": 3})
-        self.assertEqual(compose.count("./.cache/q2:/cache/q2"), 3)
+    def test_cache_replicas_share_storage_and_downloaders_keep_private_state(self):
+        compose = render(BASE | {"IMAGE_DOWNLOADER_AMOUNT": 3, "IMAGE_CACHE_AMOUNT": 2})
+        self.assertEqual(compose.count("./.state/q2_cache:/data/cache"), 2)
         self.assertEqual(compose.count("DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}"), 3)
-        self.assertEqual(compose.count("IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}"), 3)
+        self.assertNotIn("IMAGE_CACHE_DIR", compose)
+        self.assertNotIn("/cache/q2", compose)
+        self.assertIn("image_cache_1", services_of(compose))
+        self.assertNotIn("image_cache_2", services_of(compose))
+        for replica in range(3):
+            self.assertIn(f"./.state/image_downloader_{replica}:/data", compose)
         self.assertNotIn("IMAGE_CACHE_MAX_BYTES", compose)
+        self.assertEqual(compose.count("IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}"), 6)
 
     def test_each_classifier_has_its_own_persistent_directory(self):
         compose = render(BASE | {"CLASSIFIER_AMOUNT": 3})

@@ -31,7 +31,7 @@ def declare_control_queues(host, exchange_name, replica_count):
 # Cola de RabbitMQ con nombre fijo, durable y con mensajes persistentes, que varios consumidores pueden compartir.
 class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
 
-    def __init__(self, host, queue_name, heartbeat=60):
+    def __init__(self, host, queue_name, heartbeat=60, *, exclusive=False):
         self._queue_name = queue_name
         self._connection = None
         self._channel = None
@@ -39,6 +39,7 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
         self._publishing_confirmed = False
         self._capacity_loop = False
         self._stop_requested = False
+        self._exclusive = exclusive
 
         try:
             self._connection = pika.BlockingConnection(
@@ -83,7 +84,8 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
 
         try:
             self._consumer_tag = self._channel.basic_consume(
-                queue=self._queue_name, on_message_callback=_on_delivery
+                queue=self._queue_name, on_message_callback=_on_delivery,
+                **({'exclusive': True} if self._exclusive else {})
             )
             self._channel.start_consuming()
         except pika.exceptions.AMQPConnectionError as e:
@@ -126,7 +128,8 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
                 if can_accept():
                     if self._consumer_tag is None:
                         self._consumer_tag = self._channel.basic_consume(
-                            queue=self._queue_name, on_message_callback=delivery)
+                            queue=self._queue_name, on_message_callback=delivery,
+                            **({'exclusive': True} if self._exclusive else {}))
                 else:
                     pause()
                 self._connection.process_data_events(time_limit=0.2)

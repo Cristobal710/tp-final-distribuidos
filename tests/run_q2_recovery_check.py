@@ -9,6 +9,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--publisher-check", action="store_true")
+    parser.add_argument("--skip-large", action="store_true", help="omit the streamed image larger than 64 MiB")
     arguments = parser.parse_args()
     name = "tpq2recovery" + uuid.uuid4().hex[:12]
     if not arguments.no_build:
@@ -27,10 +28,13 @@ def main():
                 raise TimeoutError("Q2 recovery broker did not start")
             time.sleep(2)
         command(["docker", "run", "--rm", "--name", name + "-check", "--network", name,
+                 "--tmpfs", "/tmp:rw,size=2g",
                  "-e", f"RABBITMQ_TEST_HOST={name}", "-v", f"{ROOT}:/repo:ro", "-w", "/repo",
-                 "--entrypoint", "python3", "tp-gateway", "-m", "tests.rabbitmq_q2_check"], timeout=300)
+                 "--entrypoint", "python3", "tp-gateway", "-m", "tests.rabbitmq_q2_check",
+                 *(["--skip-large"] if arguments.skip_large else [])], timeout=600)
         if arguments.publisher_check:
             command(["docker", "run", "--rm", "--name", name + "-check", "--network", name,
+                     "--tmpfs", "/tmp:rw,size=2g",
                      "-e", f"RABBITMQ_TEST_HOST={name}", "-v", f"{ROOT}:/repo:ro", "-w", "/repo",
                      "--entrypoint", "python3", "tp-gateway", "-m", "tests.rabbitmq_publisher_check"], timeout=120)
     finally:

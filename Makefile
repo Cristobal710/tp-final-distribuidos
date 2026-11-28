@@ -4,6 +4,12 @@ compose:
 	python3 src/tools/compose/generate_compose.py
 .PHONY: compose
 
+# Optional: startup already checks/initializes the shared cache volume automatically.
+init-cache: compose
+	docker compose build image_cache_0
+	docker compose run --rm --no-deps image_cache_0 --initialize
+.PHONY: init-cache
+
 up: compose
 	COMPOSE_HTTP_TIMEOUT=300 docker compose -f docker-compose.yaml up --build --remove-orphans --detach
 	docker compose -f docker-compose.yaml logs --follow

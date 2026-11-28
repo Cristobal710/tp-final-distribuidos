@@ -4,6 +4,8 @@ Sistema distribuido que analiza los artículos en inglés y francés del dataset
 
 ## Ejecución
 
+Cada nodo de caché verifica el volumen compartido `.state/q2_cache` al arrancar: reutiliza un directorio inicializado y prepara uno vacío automáticamente bajo el lock compartido. Esto cubre `make up`, `make run`, `make run-subsets`, Docker Compose y reinicios, sin ejecutar `make init-cache` por separado. El montaje sigue siendo obligatorio; un marcador inválido o un directorio con datos sin marcador produce un error. Desplegar esta versión entre ejecuciones, con journals nuevos para el protocolo Q2 v2 y conservando el estado anterior.
+
 `make up`: inicia los contenedores y sigue los logs de todos en un solo flujo de salida.
 
 `make down`: detiene los contenedores y libera los recursos asociados.
@@ -35,7 +37,7 @@ Los contenedores siguen conectandose a `rabbitmq:5672` dentro de la red de Docke
 
 ### Cantidad de nodos
 
-La cantidad de instancias de cada nodo se elige en `nodes.env`. `docker-compose.yaml` se genera a partir de ese archivo, así que no hay que editarlo a mano. `make up`, `make run` y `make run-subsets` lo regeneran solos, y `make compose` lo regenera sin levantar nada. Al bajar una cantidad, las instancias que sobran se borran al levantar de nuevo. Sigue habiendo un solo gateway.
+La cantidad de instancias de cada nodo se elige en `nodes.env`. `docker-compose.yaml` se genera a partir de ese archivo, así que no hay que editarlo a mano. `make up`, `make run` y `make run-subsets` lo regeneran solos, y `make compose` lo regenera sin levantar nada. Al bajar una cantidad, las instancias que sobran se borran al levantar de nuevo. `IMAGE_CACHE_AMOUNT` configura las réplicas de caché (3 por defecto), independientemente de `IMAGE_DOWNLOADER_AMOUNT`. Bully elige un líder y los monitores vigilan ambos grupos. Sigue habiendo un solo gateway.
 
 ### Validación de resultados
 
@@ -104,7 +106,14 @@ src/
     image_downloader/
       main.py             configuracion, SIGTERM y arranque
       image_downloader.py descarga en un hilo aparte y publica cada resultado de Q2
-      download.py         HTTP con limites, reintentos y cancelacion
+      download.py         un intento HTTP a disco con buffers acotados
+      cache_client.py     GET/SET y receptor TCP de imágenes
+      Dockerfile
+      requirements.txt
+    image_cache/
+      main.py             inicialización, Bully, heartbeat y watchdog
+      cache_state.py      lock del volumen, blobs y journal compartido
+      cache_service.py    consumidor GET/SET/END y transferencias TCP
       Dockerfile
       requirements.txt
     text_processor/
@@ -226,10 +235,8 @@ docker-compose.subsets.yaml  agrega client_1 y hace que cada cliente mande su su
 | `CLASSIFICATION_QUEUE` | Cola donde publica los artículos | `clasificacion` |
 | `RESULTS_QUEUE_PREFIX` | Cola consumida: prefijo seguido de `.<GATEWAY_ID>` | `resultados` |
 | `CLASSIFIER_AMOUNT` | Origenes de entrada para Q1 y Q2 | `1` |
-| `FILTER_BIOGRAPHY_AMOUNT` | Destinos de CLIENT_DONE del filtro | `1` |
-| `FILTER_CONTROL_EXCHANGE` | Control durable de filtros | `control_filter_biography` |
-| `DOWNLOADER_CONTROL_EXCHANGE` | Estado y CLIENT_DONE de descargadores | `control_image_downloader` |
-| `IMAGE_DOWNLOADER_AMOUNT` | Destinos de control y estado de Q2 | `1` |
+| `Q2_SPOOL_DIR` | Staging a disco de imágenes y salidas pendientes | `/data/q2_spool` |
+| `GATEWAY_MAX_IMAGE_SENDERS` | Emisores concurrentes al cliente | `2` |
 | `COMPARATOR_AMOUNT` | Origenes esperados para Q5 | `1` |
 | `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar la conexion a clasificacion | `30` |
 
@@ -261,7 +268,7 @@ verifica este comportamiento contra un broker real.
 | `RABBITMQ_HOST` | Host de RabbitMQ | `rabbitmq` |
 | `BIO_QUEUE` | Cola de candidatos de Q2 | `bio` |
 | `IMAGES_QUEUE` | Cola compartida de pedidos de imagen | `imagenes` |
-| `CONTROL_EXCHANGE` | Control durable de CLIENT_DONE | `control_filter_biography` |
+| `CONTROL_EXCHANGE` | Cola de control heredada; no recibe nuevos CLIENT_DONE del gateway | `control_filter_biography` |
 | `RESULTS_QUEUE_PREFIX` | Manifiestos y controles por gateway | `resultados` |
 | `DATA_DIR` | Journal privado del filtro | `/data` |
 | `OUTBOX_MAX_PENDING_BYTES` | Limite blando de salidas pendientes mas una transaccion | `67108864` |
@@ -269,26 +276,33 @@ verifica este comportamiento contra un broker real.
 | `MAX_BATCH_BYTES` | Maximo de bytes del mensaje completo | `1048576` |
 | `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar una conexion de salida | `30` |
 
-### Image downloader
+### Image downloader y caché Q2
 
 | Variable | Descripción | Por defecto |
 |---|---|---|
-| `IMAGE_DOWNLOADER_ID` | Identificador del descargador | `0` |
-| `IMAGE_DOWNLOADER_AMOUNT` | Cantidad de descargadores | `1` |
-| `RABBITMQ_HOST` | Host de RabbitMQ | `rabbitmq` |
-| `IMAGES_QUEUE` | Cola compartida de pedidos de imagen | `imagenes` |
-| `CONTROL_EXCHANGE` | Respuestas de estado y CLIENT_DONE | `control_image_downloader` |
-| `DATA_DIR` | Journal y payloads privados | `/data` |
+| `IMAGE_DOWNLOADER_ID` / `IMAGE_DOWNLOADER_AMOUNT` | Identidad y cantidad de descargadores | `0` / `1` |
+| `RABBITMQ_HOST` | Broker de mensajes durables | `rabbitmq` |
+| `IMAGES_QUEUE` | Pedidos de imagen | `imagenes` |
+| `CONTROL_EXCHANGE` | Respuestas GET/SET por réplica | `control_image_downloader` |
+| `DATA_DIR` | Journal privado y archivos de salida del descargador | `/data` |
 | `MAX_PENDING_BATCHES` | Pedidos aceptados sin resolver | `2` |
-| `OUTBOX_MAX_PENDING_BYTES` | Capacidad para una salida pendiente | `67108864` |
-| `Q2_STATUS_RETRY_SECONDS` | Intervalo de reintento de consulta recuperada | `5` |
-| `RESULTS_QUEUE_PREFIX` | Prefijo de las colas por gateway | `resultados` |
-| `DOWNLOAD_TIMEOUT_SECONDS` | Timeout de las operaciones de red y presupuesto por intento, revisado entre lecturas | `10` |
-| `DOWNLOAD_RETRY_SECONDS` | Espera inicial entre intentos; se duplica hasta 60 segundos o la espera inicial si es mayor, respetando Retry-After | `1` |
-| `DOWNLOAD_INTERVAL_SECONDS` | Intervalo minimo entre inicios de intentos HTTP por descargador; `0` desactiva el throttle | `0` |
-| `IMAGE_CACHE_DIR` | Directorio de la cache persistente de imagenes; vacio la desactiva | `/cache/q2` |
-| `MAX_RESULT_BYTES` | Maximo de bytes del resultado JSON completo | `67108864` |
-| `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar una conexion de salida | `30` |
+| `Q2_CACHE_REQUEST_QUEUE` | GET/SET y copias del marcador END | `q2_cache_requests` |
+| `Q2_RESULT_MARKER_EXCHANGE` | Exchange directo para END | `q2_result_markers` |
+| `RESULTS_QUEUE_PREFIX` | Prefijo de cola por gateway | `resultados` |
+| `HTTP_CONNECT_TIMEOUT_SECONDS` | Timeout de conexión HTTP | `10` |
+| `HTTP_READ_IDLE_TIMEOUT_SECONDS` | Timeout de inactividad de lectura HTTP | `30` |
+| `DOWNLOAD_INTERVAL_SECONDS` | Separación mínima entre inicios HTTP por réplica | `0` |
+| `CACHE_RPC_TIMEOUT_SECONDS` | Espera de RPC sin transferencia activa | `5` |
+| `IMAGE_TRANSFER_PORT` / `IMAGE_TRANSFER_IDLE_SECONDS` | TCP del descargador y timeout de inactividad | `9100` / `30` |
+| `IMAGE_CHUNK_BYTES` | Buffer/mensaje de datos; no limita el archivo completo | `65536` |
+| `IMAGE_CACHE_ID` / `IMAGE_CACHE_AMOUNT` | Identidad y cantidad de réplicas de caché | `0` / `1` |
+| `CACHE_DATA_DIR` | Volumen compartido exclusivo de las cachés | `/data/cache` |
+| `CACHE_REQUIRE_MOUNT` | Rechazar una ruta que no sea el montaje esperado | `1` |
+| `CACHE_ELECTION_PORT` | Puerto de Bully, separado del heartbeat 9000 | `9001` |
+| `CACHE_MAX_TRANSFERS` / `CACHE_MAX_PENDING_COMMANDS` | Transferencias y trabajo admitido acotados | `2` / `64` |
+| `PUBLISHER_IDLE_SECONDS` | Renovación de conexiones ociosas | `30` |
+
+La política Wikimedia es fija: cinco intentos totales y esperas de 15, 30, 45 y 60 segundos. Los reintentos de caché, TCP y publicación no consumen ese presupuesto. No hay límite de tamaño total de imagen; las cotas se aplican a buffers, metadatos y concurrencia.
 
 ### Text processor
 
@@ -387,39 +401,19 @@ verifica este comportamiento contra un broker real.
 
 ## Q2
 
-El clasificador envia a `bio` los articulos hasta 2020 con sections e image_url.
-Filter biography busca `biography` o `biographie` sin distinguir mayusculas,
-asigna IDs estables por posicion dentro del batch y guarda pedidos de imagenes
-y un manifiesto con la cantidad de trabajos antes del ACK. Cada replica tiene
-su journal en `.state/filter_biography_<id>`.
+El clasificador y el filtro conservan los IDs por posición, manifiestos y cobertura de entrada. El descargador registra cada pedido antes del ACK y consulta la caché para asignar un propietario estable al trabajo `(client_id, job_id)`. Repetir una URL en otro trabajo sigue generando su resultado correspondiente.
 
-El descargador guarda los pedidos antes del ACK, admite dos pedidos pendientes
-y usa un unico hilo para consultar, descargar, guardar y publicar. Al recuperar
-un trabajo sin decision consulta al gateway antes de leer cache o HTTP. Una
-salida ya guardada se reenvia directamente con los mismos bytes hasta registrar
-la confirmacion del broker. Su journal y payloads privados estan en
-`.state/image_downloader_<id>`.
+Las réplicas `image_cache_N` comparten `.state/q2_cache`. Bully elige el líder, que adquiere un `flock` antes de recuperar o escribir el journal. Solo él consume `q2_cache_requests`. GET/SET transporta metadatos por RabbitMQ; en un HIT el líder abre TCP y envía el archivo al descargador. En SET abre TCP y lo recibe. Ambos caminos usan una cabecera acotada seguida de bytes crudos, con tamaño y SHA-256 conocidos. Un SET incompleto se reintenta desde el archivo/journal privado del descargador; `SET_OK` se envía después del commit durable.
 
-La cache compartida `.cache/q2` conserva archivos completos por SHA-256 de URL,
-con lock y reemplazo atomico. `IMAGE_CACHE_DIR=` la desactiva. Se consulta antes
-de cada intento HTTP y no revalida URLs ni borra imagenes automaticamente.
-`DOWNLOAD_INTERVAL_SECONDS` espacia los intentos por replica; por defecto vale 0.
-HTTP conserva los bytes originales, exige image/* y reintenta timeouts, errores
-de conexion, 429 y 5xx con backoff y Retry-After hasta obtener la imagen o cancelar.
-Los errores permanentes y resultados que exceden 64 MiB generan un descarte
-terminal. Los bytes crudos tambien estan acotados; no se retoman cuerpos parciales.
+Wikimedia se descarga a disco, como máximo cinco veces por trabajo, con cuatro esperas de 15/30/45/60 segundos. El contador sobrevive reinicios. Un fallo de caché o RabbitMQ no genera SKIP ni repite HTTP cuando ya existe el archivo. Los fallos permanentes de origen pueden generar SKIP antes; el quinto fallo transitorio agota el presupuesto. Los errores de disco son fallos de infraestructura.
 
-El gateway acepta solo el primer exito o descarte de cada trabajo. Las URLs
-repetidas de articulos distintos siguen generando trabajos distintos. Q2 termina
-cuando los IDs de los clasificadores cubren la entrada, hay un manifiesto por
-biografia y una decision por posicion. No depende de EOF de filtros o descargadores.
-Tras completar las cinco consultas, CLIENT_DONE permite retirar journals y
-payloads; se conservan las marcas terminales. Los controles y el heartbeat
-siguen funcionando con el consumidor de datos pausado por capacidad.
+El resultado seleccionado queda inmutable en el journal privado. El descargador publica BEGIN y CHUNKs binarios persistentes en `resultados.<gateway_id>`. Tras confirmar todo el cuerpo publica END una vez en `q2_result_markers`, con bindings a esa cola y a `q2_cache_requests`. La caché registra BODY_PUBLISHED antes del ACK de su copia. Al recuperar, esa prueba permite reenviar solo END. La publicación final requiere su confirmación y un SET en la caché. Ninguno de esos estados afirma que el cliente ya recibió la imagen.
 
-Ver [recuperacion de Q2](docs/recuperacion_q2.md) para protocolo, limites,
-orden de persistencia, supuestos y pruebas. El despliegue debe hacerse entre
-ejecuciones de clientes, con el mismo protocolo y configuracion en las replicas.
+El gateway ensambla y valida el archivo en disco, deduplica por trabajo y transmite al cliente un Q2_IMAGE pequeño seguido de exactamente los bytes del archivo, bajo el lock de su sesión. El cliente verifica el hash y guarda `images/<sha256>.png`, sin transcodificar. Q2 conserva sus condiciones de fin por cobertura, manifiestos y una decisión por posición.
+
+El gateway no consulta trabajadores ni emite estado, recibos o CLIENT_DONE internos. Los archivos privados se liberan después de la publicación final; los metadatos de deduplicación se retienen. La limpieza por cliente se difiere. El modelo mantiene gateway, broker y cliente vivos, discos de trabajadores preservados y volumen de caché compartido disponible.
+
+Ver [recuperación de Q2](docs/recuperacion_q2.md) para orden de persistencia, fallos, operación y pruebas.
 
 ## Q3 y Q4
 
@@ -491,11 +485,12 @@ Q1 verifica identidades de batches y Q2 cobertura de clasificadores, manifiestos
 Q5 espera todos los comparadores y sus cantidades locales de sent.
 
 El protocolo externo conserva ARTICLES=1 y END_OF_DATA=2 y agrega RESULTS=3 (`{query, rows}`),
-QUERY_DONE=4 (`{query}`), ALL_DONE=5 y ERROR=6. ALL_DONE solo llega despues del fin de entrada y de las cinco consultas.
+QUERY_DONE=4 (`{query}`), ALL_DONE=5, ERROR=6 y Q2_IMAGE=7 (metadatos acotados seguidos del cuerpo crudo).
+ALL_DONE solo llega despues del fin de entrada y de las cinco consultas.
 El gateway cierra entonces el socket; el cliente exige ese cierre y falla ante resultados posteriores o finales incompletos.
 
-Los resultados se escriben progresivamente en `q1.jsonl` a `q5.jsonl`. Q2 recibe el array original de bytes,
-guarda cada imagen en `images/<sha256>.bin` y escribe `[name, url, sha256, cantidad_bytes]` en su JSONL.
+Los resultados se escriben progresivamente en `q1.jsonl` a `q5.jsonl`. Q2 recibe metadatos y un cuerpo de bytes crudos en bloques acotados,
+guarda cada imagen en `images/<sha256>.png` y escribe `[name, url, sha256, cantidad_bytes]` en su JSONL.
 Al terminar correctamente se escribe `summary.json`, con filas enviadas, filas recibidas y consultas completas.
 Para conservar resultados de un cliente normal en Docker hay que montar `RESULT_DIR` en el host. El compose ya lo hace con `client_0` en `results/client_0/`.
 

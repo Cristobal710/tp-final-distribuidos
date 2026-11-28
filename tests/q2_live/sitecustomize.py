@@ -1,3 +1,4 @@
+"""Trace real urllib attempts without replacing download or retry behavior."""
 import json
 import os
 import time
@@ -21,7 +22,7 @@ def traced_urlopen(request, *args, **kwargs):
         response = original(request, *args, **kwargs)
     except urllib.error.HTTPError as error:
         record({'event': 'error', 'url': url, 'status': error.code, 'reason': str(error.reason),
-                'retry_after': error.headers.get('Retry-After'),
+                'retry_after': error.headers.get('Retry-After') if error.headers else None,
                 'body': error.read(1024).decode('utf-8', errors='replace')})
         raise
     except Exception as error:

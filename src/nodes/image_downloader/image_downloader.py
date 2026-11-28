@@ -1,13 +1,33 @@
+"""Q2 durable jobs: cache coordination, bounded HTTP attempts and file publication."""
 import hashlib
 import logging
+import math
 import threading
+import time
 from dataclasses import dataclass, field
 
-from common.protocol import external, internal, q2
-from common.publisher.output_queue import OutputQueue
+from common.protocol import external, internal, q2, q2_stream
+from cache_client import CacheUnavailable
 from download import DownloadCancelled, DownloadError
-from q2_status import GatewayStatus
-from result_payload import OversizedResult, result_chunks
+
+BACKOFFS = (15, 30, 45, 60)
+MAX_ATTEMPTS = 5
+
+
+@dataclass
+class _Job:
+    description: dict
+    attempts: int = 0
+    attempt_active: bool = False
+    next_attempt_at: float = 0
+    raw: dict = None
+    cached: bool = False
+    selected: dict = None
+    output_published: bool = False
+    settled: bool = False
+    retry_at: float = 0
+    infrastructure_failure: str = None
+    registered: bool = False
 
 
 @dataclass
@@ -15,76 +35,67 @@ class _ClientState:
     gateway_id: int
     requests: dict = field(default_factory=dict)
     jobs: dict = field(default_factory=dict)
-    decisions: dict = field(default_factory=dict)
-    settled: set = field(default_factory=set)
-    recovered: set = field(default_factory=set)
     unsettled_requests: set = field(default_factory=set)
-    closing: bool = False
-    suspended: bool = False
 
 
 class ImageDownloader:
     def __init__(self, downloader_id, open_input_queue, open_control_input, open_results_queue,
-                 download_image, recovery_log, payload_store, *, max_result_bytes,
-                 max_pending_batches=2, max_pending_bytes=64 * 1024 * 1024,
-                 status_retry_seconds=5, results_prefix="resultados", recovered=None, retry_seconds=1):
-        if (not 0 < max_result_bytes <= external.MAX_VALUE_SIZE or max_pending_batches < 1
-                or max_pending_bytes < max_result_bytes or payload_store.max_bytes < max_result_bytes):
-            raise ValueError("Limites del descargador invalidos")
+                 download_image, recovery_log, image_store, *, cache, open_marker_queue,
+                 max_pending_batches=2, results_prefix="resultados", recovered=None,
+                 retry_seconds=1, chunk_bytes=65536, clock=time.time):
+        if (downloader_id < 0 or max_pending_batches < 1 or not math.isfinite(retry_seconds)
+                or retry_seconds <= 0 or not 1 <= chunk_bytes <= q2_stream.MAX_CHUNK_BYTES):
+            raise ValueError("Configuracion invalida del descargador")
+        self.downloader_id = downloader_id
         self._origin = f"image_downloader_{downloader_id}"
         self._open_input_queue, self._open_control_input = open_input_queue, open_control_input
+        self._open_results_queue, self._open_marker_queue = open_results_queue, open_marker_queue
         self._input_queue = self._control_input = None
-        self._open_results_queue = open_results_queue
-        self._results_queues = {}
-        self._results_prefix = results_prefix
+        self._results_queues, self._marker_queues = {}, {}
         self._download_image = download_image
-        self._log, self._payloads = recovery_log, payload_store
-        self._max_result_bytes = max_result_bytes
-        self._max_pending_batches, self._max_pending_bytes = max_pending_batches, max_pending_bytes
-        self._config = dict(format=1, max_result_bytes=max_result_bytes, results_prefix=results_prefix)
-        self._outbox = OutputQueue(recovery_log, retire_on_client_done=True)
-        self._status = GatewayStatus(downloader_id, status_retry_seconds)
+        self._log, self._images, self._cache = recovery_log, image_store, cache
+        self._max_pending_batches = max_pending_batches
+        self._results_prefix, self._chunk_bytes = results_prefix, chunk_bytes
+        self._config = dict(format=2, results_prefix=results_prefix)
+        self._clock, self._retry_seconds, self._recovered = clock, retry_seconds, recovered
         self._clients, self._finished = {}, set()
         self._lock = threading.RLock()
-        self._wake = threading.Event()
-        self._stopping = threading.Event()
-        self._control_ready = threading.Event()
-        self._cancelled = threading.Event()
-        self._active = None
-        self._recovered = recovered
-        self._retry_seconds = retry_seconds
+        self._wake, self._stopping, self._control_ready = threading.Event(), threading.Event(), threading.Event()
         self._error = None
-        self._control_thread = threading.Thread(target=self._consume_control, name=self._origin + "-control")
         self._work_thread = threading.Thread(target=self._work_loop, name=self._origin + "-work")
+        self._control_thread = threading.Thread(target=self._consume_control, name=self._origin + "-control")
 
     def recover(self):
         with self._lock:
             self._clients.clear()
             self._finished.clear()
-            self._outbox = OutputQueue(self._log, retire_on_client_done=True)
             for client_id, record in self._log.recover():
                 if record is None:
                     self._finished.add(client_id)
                 else:
                     self._validate_record(client_id, record)
                     self._apply(client_id, record)
-            for state in self._clients.values():
-                state.recovered = set(state.jobs) - set(state.decisions)
-            if len(self._outbox.items()) > 1 or self._outbox.pending_bytes > self._max_pending_bytes:
-                raise ValueError("Capacidad de salida recuperada invalida")
-            for client_id in self._finished:
-                self._log.finish(client_id)
-        for client_id in self._finished:
-            self._payloads.delete_client(client_id)
-        self._finish_closing()
-        self._payloads.reconcile(item.body_ref for item in self._outbox.items() if item.body_ref is not None)
+            for client_id, state in self._clients.items():
+                for job_id, job in state.jobs.items():
+                    if job.infrastructure_failure and job.raw is None and not job.settled:
+                        raise OSError(f"Q2 {client_id}/{job_id} requiere recuperar su archivo: {job.infrastructure_failure}")
+                    if job.raw is not None and not job.settled:
+                        self._images.validate(job.raw)
+                    if job.attempt_active and job.raw is None and job.selected is None and not job.settled:
+                        self._failed_attempt(client_id, job_id, "wikimedia_attempt_interrupted")
+            self._cleanup_settled()
+            self._images.reconcile(job.raw for state in self._clients.values() for job in state.jobs.values()
+                                   if job.raw is not None and not job.settled)
 
     def run(self):
         self.recover()
+        self._cache.start()
         self._control_thread.start()
         try:
             if not self._control_ready.wait(30):
                 raise TimeoutError("No arranco el control del descargador")
+            if self._error is not None:
+                raise self._error
             self._work_thread.start()
             self._input_queue = self._open_input_queue()
             if not self._stopping.is_set():
@@ -93,12 +104,14 @@ class ImageDownloader:
                 self._input_queue.start_consuming(self._on_message, can_accept=self.can_accept)
         finally:
             self.stop()
-            self._control_thread.join()
+            if self._control_thread.ident is not None:
+                self._control_thread.join()
             if self._work_thread.ident is not None:
                 self._work_thread.join()
+            self._cache.close()
             if self._input_queue is not None:
                 self._input_queue.close()
-        if self._error:
+        if self._error is not None:
             raise self._error
 
     def can_accept(self):
@@ -107,24 +120,21 @@ class ImageDownloader:
                     and sum(len(state.unsettled_requests) for state in self._clients.values()) < self._max_pending_batches)
 
     @staticmethod
-    def _stop_consumer(queue):
-        if queue is not None:
+    def _stop_consumer(consumer):
+        if consumer is not None:
             try:
-                queue.stop_consuming()
+                consumer.stop_consuming()
             except Exception:
                 logging.exception("No se pudo detener un consumidor")
 
     def stop(self):
-        with self._lock:
-            self._stopping.set()
-            self._cancelled.set()
-        self._status.cancel_all()
+        self._stopping.set()
         self._wake.set()
         self._stop_consumer(self._input_queue)
         self._stop_consumer(self._control_input)
+        self._cache.close()
 
-    def close(self):
-        self.stop()
+    close = stop
 
     def _fail(self, error):
         self._error = error
@@ -146,36 +156,10 @@ class ImageDownloader:
 
     def _on_control_message(self, message, ack, nack):
         try:
-            kind, value = internal.decode(message)
-            q2.envelope(value)
-            if kind == internal.MsgType.Q2_STATUS_REPLY:
-                self._status.deliver(value)
-                ack()
-                return
-            if kind != internal.MsgType.CLIENT_DONE or value.get("msg_id") != f"gateway_{value['gateway_id']}:done":
-                raise external.ProtocolError("Control del descargador invalido")
-        except external.ProtocolError as error:
-            logging.error("Control del descargador descartado: %s", error)
-            ack()
-            return
-        try:
-            with self._lock:
-                if self._stopping.is_set():
-                    return
-                self._client_done(value["client_id"], value["gateway_id"], value["msg_id"])
-                ack()
-        except Exception as error:
-            self._fail(error)
-            raise
-
-    def _client_done(self, client_id, gateway_id, input_id):
-        if self._closing(client_id):
-            return
-        self._commit(client_id, dict(type="CLIENT_DONE", gateway_id=gateway_id, input_id=input_id))
-        if self._active == client_id:
-            self._cancelled.set()
-        self._status.cancel_client(client_id)
-        self._wake.set()
+            self._cache.deliver(message)
+        except (ValueError, external.ProtocolError) as error:
+            logging.warning("Respuesta de cache descartada: %s", error)
+        ack()
 
     def _on_message(self, message, ack, nack):
         try:
@@ -193,7 +177,7 @@ class ImageDownloader:
             with self._lock:
                 if self._stopping.is_set():
                     return
-                if self._closing(client_id):
+                if client_id in self._finished:
                     ack()
                     return
                 state = self._clients.get(client_id)
@@ -208,12 +192,11 @@ class ImageDownloader:
                         nack()
                         return
                     jobs = [dict(job_id=job_id, bio_id=value["bio_id"], name=row.name,
-                                 url=row.url, image_url=row.image_url)
+                                 article_url=row.url, image_url=row.image_url)
                             for job_id, row in zip(value["job_ids"], value["images"])]
-                    self._commit(client_id, dict(type="INPUT_ACCEPTED", input=["images", request_id],
+                    self._commit(client_id, dict(type="INPUT_ACCEPTED", input_id=request_id,
                                                  input_sha256=signature, gateway_id=value["gateway_id"],
-                                                 bio_id=value["bio_id"], jobs=jobs,
-                                                 config=self._config, outputs=[]))
+                                                 bio_id=value["bio_id"], jobs=jobs, config=self._config))
                 ack()
                 self._wake.set()
         except Exception as error:
@@ -221,214 +204,287 @@ class ImageDownloader:
             raise
 
     def _validate_record(self, client_id, record):
-        kind = record["type"]
+        kind = record.get("type")
         state = self._clients.get(client_id)
-        if kind not in ("INPUT_ACCEPTED", "IMAGE_COMPLETED", "JOB_RESOLVED", "OUTPUT_CONFIRMED", "CLIENT_DONE"):
-            raise ValueError("Registro del descargador desconocido")
-        if client_id in self._finished or state and state.closing:
-            raise ValueError("Registro despues de CLIENT_DONE")
-        if "gateway_id" in record:
-            q2.count(record["gateway_id"])
-            if state and state.gateway_id != record["gateway_id"]:
-                raise ValueError("Cambio el gateway del cliente")
+        if client_id in self._finished:
+            raise ValueError("Registro despues de cierre terminal")
         if kind == "INPUT_ACCEPTED":
             if record["config"] != self._config:
-                raise ValueError("Cambio la configuracion del descargador")
-            if state and record["input"][1] in state.requests:
-                raise ValueError("Pedido repetido en journal")
-            q2.images(dict(client_id=client_id, gateway_id=record["gateway_id"],
-                           msg_id=record["input"][1], bio_id=record["bio_id"],
-                           job_ids=[job["job_id"] for job in record["jobs"]],
-                           rows=[[job["name"], job["url"], job["image_url"]] for job in record["jobs"]]))
-            for job in record["jobs"]:
-                if job["bio_id"] != record["bio_id"] or state and job["job_id"] in state.jobs and state.jobs[job["job_id"]] != job:
+                raise ValueError("Journal Q2 incompatible; requiere despliegue coordinado")
+            if state and (state.gateway_id != record["gateway_id"] or record["input_id"] in state.requests):
+                raise ValueError("Pedido duplicado/inconsistente en journal")
+            q2.images(dict(client_id=client_id, gateway_id=record["gateway_id"], msg_id=record["input_id"],
+                           bio_id=record["bio_id"], job_ids=[job["job_id"] for job in record["jobs"]],
+                           rows=[[job["name"], job["article_url"], job["image_url"]] for job in record["jobs"]]))
+            for description in record["jobs"]:
+                if (description["bio_id"] != record["bio_id"] or state and description["job_id"] in state.jobs
+                        and state.jobs[description["job_id"]].description != description):
                     raise ValueError("Cambio la descripcion del trabajo")
-        elif kind in ("IMAGE_COMPLETED", "JOB_RESOLVED"):
-            job_id = record["job_id"]
-            if state is None or job_id not in state.jobs or job_id in state.decisions:
-                raise ValueError("Decision sin trabajo pendiente")
-            if record["outcome"] not in ("success", "skip"):
-                raise ValueError("Decision desconocida")
-            if kind == "IMAGE_COMPLETED":
-                outputs = record["outputs"]
-                if self._outbox.peek() is not None or len(outputs) != 1:
-                    raise ValueError("Solo se permite una salida pendiente")
-                output = outputs[0]
-                if (output["msg_id"] != job_id + ":q2"
-                        or output["destination"] != f"{self._results_prefix}.{state.gateway_id}"):
-                    raise ValueError("Salida Q2 con identidad invalida")
-                if record["outcome"] == "success":
-                    self._payloads._path(output["body_ref"])
-                else:
-                    _, value = internal.decode(output["body"].encode("utf-8"))
-                    if value["outcome"] != "skip" or value["client_id"] != client_id or value["msg_id"] != output["msg_id"]:
-                        raise ValueError("Descarte Q2 inconsistente")
-        elif kind == "OUTPUT_CONFIRMED":
-            if not self._outbox.contains((client_id, record["msg_id"], record["destination"])):
-                raise ValueError("Confirmacion sin salida pendiente")
+            return
+        if state is None or record.get("job_id") not in state.jobs:
+            raise ValueError("Registro sin trabajo pendiente")
+        job = state.jobs[record["job_id"]]
+        if job.settled:
+            raise ValueError("Registro despues de publicacion final")
+        if kind == "WIKIMEDIA_ATTEMPT_STARTED":
+            if (job.raw is not None or job.selected is not None or job.attempt_active
+                    or record["attempt"] != job.attempts + 1 or record["attempt"] > MAX_ATTEMPTS):
+                raise ValueError("Intento Wikimedia invalido")
+        elif kind == "WIKIMEDIA_ATTEMPT_FAILED":
+            if (not job.attempt_active or record["attempt"] != job.attempts
+                    or not math.isfinite(record["next_attempt_at"])):
+                raise ValueError("Fallo Wikimedia invalido")
+        elif kind == "RAW_IMAGE_READY":
+            if job.raw is not None or job.selected is not None:
+                raise ValueError("Imagen local repetida")
+            self._images.path(record["reference"])
+        elif kind == "INFRASTRUCTURE_FAILED":
+            if not job.attempt_active or not isinstance(record.get("reason"), str):
+                raise ValueError("Fallo de infraestructura sin intento activo")
+        elif kind == "RESULT_READY":
+            if job.selected is not None:
+                raise ValueError("Resultado seleccionado repetido")
+            descriptor = record["descriptor"]
+            # Encoding performs the full shared descriptor validation.
+            q2_stream.encode_frame("SKIP" if descriptor["outcome"] == "skip" else "BEGIN", descriptor)
+            if (descriptor["client_id"] != client_id or descriptor["job_id"] != record["job_id"]
+                    or descriptor["gateway_id"] != state.gateway_id or descriptor["owner_id"] != self.downloader_id):
+                raise ValueError("Resultado para otro trabajo")
+            if descriptor["outcome"] == "success" and (job.raw is None or any(
+                    descriptor[key] != job.raw[key] for key in ("size", "sha256"))):
+                raise ValueError("Resultado sin imagen local consistente")
+        elif kind == "OUTPUT_PUBLISHED":
+            if job.selected is None or job.output_published:
+                raise ValueError("Publicacion sin resultado pendiente")
+        elif kind == "CACHE_PUBLICATION_CONFIRMED":
+            if record.get("outcome") not in ("success", "skip"):
+                raise ValueError("Publicacion final sin decision")
+        else:
+            raise ValueError("Registro del descargador desconocido")
 
     def _commit(self, client_id, record):
-        self._validate_record(client_id, record)
-        self._log.append(client_id, record)
-        self._apply(client_id, record)
+        with self._lock:
+            self._validate_record(client_id, record)
+            self._log.append(client_id, record)
+            self._apply(client_id, record)
 
     def _apply(self, client_id, record):
         kind = record["type"]
-        if kind in ("INPUT_ACCEPTED", "CLIENT_DONE"):
+        if kind == "INPUT_ACCEPTED":
             state = self._clients.setdefault(client_id, _ClientState(record["gateway_id"]))
+            state.requests[record["input_id"]] = dict(signature=record["input_sha256"],
+                                                    jobs={job["job_id"] for job in record["jobs"]})
+            for description in record["jobs"]:
+                state.jobs.setdefault(description["job_id"], _Job(description))
         else:
             state = self._clients[client_id]
-        if kind == "INPUT_ACCEPTED":
-            state.requests[record["input"][1]] = dict(signature=record["input_sha256"],
-                                                     jobs={job["job_id"] for job in record["jobs"]})
-            for job in record["jobs"]:
-                state.jobs[job["job_id"]] = job
-        elif kind in ("IMAGE_COMPLETED", "JOB_RESOLVED"):
-            state.decisions[record["job_id"]] = record["outcome"]
-            state.recovered.discard(record["job_id"])
-            if kind == "JOB_RESOLVED":
-                state.settled.add(record["job_id"])
-        elif kind == "OUTPUT_CONFIRMED":
-            state.settled.add(record["msg_id"][:-3])
-        elif kind == "CLIENT_DONE":
-            state.closing = True
-        self._outbox.apply(client_id, record)
-        state.unsettled_requests = {request_id for request_id, request in state.requests.items()
-                                    if not state.closing and not request["jobs"] <= state.settled}
+            job = state.jobs[record["job_id"]]
+            if kind == "WIKIMEDIA_ATTEMPT_STARTED":
+                job.attempts, job.attempt_active = record["attempt"], True
+            elif kind == "WIKIMEDIA_ATTEMPT_FAILED":
+                job.attempt_active = False
+                job.next_attempt_at = record["next_attempt_at"]
+            elif kind == "RAW_IMAGE_READY":
+                job.raw, job.cached, job.attempt_active = record["reference"], record["cached"], False
+            elif kind == "INFRASTRUCTURE_FAILED":
+                job.infrastructure_failure = record["reason"]
+                job.attempt_active = False
+            elif kind == "RESULT_READY":
+                job.selected, job.attempt_active = record["descriptor"], False
+            elif kind == "OUTPUT_PUBLISHED":
+                job.output_published = True
+            elif kind == "CACHE_PUBLICATION_CONFIRMED":
+                job.settled = True
+        settled = {key for key, job in state.jobs.items() if job.settled}
+        state.unsettled_requests = {key for key, request in state.requests.items() if not request["jobs"] <= settled}
 
-    def _closing(self, client_id):
-        state = self._clients.get(client_id)
-        return client_id in self._finished or state is not None and state.closing
+    def _failed_attempt(self, client_id, job_id, reason):
+        job = self._clients[client_id].jobs[job_id]
+        delay = BACKOFFS[job.attempts - 1] if job.attempts < MAX_ATTEMPTS else 0
+        self._commit(client_id, dict(type="WIKIMEDIA_ATTEMPT_FAILED", job_id=job_id,
+                                     attempt=job.attempts, next_attempt_at=self._clock() + delay, reason=reason[:256]))
 
-    def _finish_closing(self):
-        with self._lock:
-            closing = [client_id for client_id, state in self._clients.items()
-                       if state.closing and self._active != client_id]
-            for client_id in closing:
-                self._log.finish(client_id)
-                self._finished.add(client_id)
-                del self._clients[client_id]
-        for client_id in closing:
-            self._payloads.delete_client(client_id)
+    def _select(self, client_id, job_id, *, reason=None):
+        state = self._clients[client_id]
+        job = state.jobs[job_id]
+        fields = dict(size=job.raw["size"], sha256=job.raw["sha256"]) if reason is None else dict(outcome="skip", reason=reason)
+        descriptor = q2_stream.make_descriptor(client_id, state.gateway_id, job_id, self.downloader_id,
+                                               job.description["name"], job.description["article_url"],
+                                               chunk_bytes=self._chunk_bytes, **fields)
+        self._commit(client_id, dict(type="RESULT_READY", job_id=job_id, descriptor=descriptor))
 
-    def _results_queue(self, gateway_id):
-        if gateway_id not in self._results_queues:
-            self._results_queues[gateway_id] = self._open_results_queue(gateway_id)
-        return self._results_queues[gateway_id]
+    def _publisher(self, gateway_id, marker=False):
+        publishers, factory = (self._marker_queues, self._open_marker_queue) if marker else (self._results_queues, self._open_results_queue)
+        if gateway_id not in publishers:
+            publishers[gateway_id] = factory(gateway_id)
+        return publishers[gateway_id]
 
-    def _publish_pending(self, item):
-        body = item.body if item.body is not None else self._payloads.read(item.body_ref)
-        with self._lock:
-            if self._stopping.is_set() or not self._outbox.contains(item.key):
-                return
-            gateway_id = self._clients[item.client_id].gateway_id
-        publisher = self._results_queue(gateway_id)
-        with self._lock:
-            if self._stopping.is_set() or not self._outbox.contains(item.key):
-                return
+    def _check_stop(self):
+        if self._stopping.is_set():
+            raise DownloadCancelled()
+
+    def _send_result(self, client_id, job_id, body_proof):
+        state, job = self._clients[client_id], self._clients[client_id].jobs[job_id]
+        descriptor = job.selected
+        self._check_stop()
         try:
-            publisher.send(body)
+            if descriptor["outcome"] == "skip":
+                self._publisher(state.gateway_id).send(q2_stream.encode_frame("SKIP", descriptor))
+            else:
+                if not body_proof:
+                    publisher = self._publisher(state.gateway_id)
+                    publisher.send(q2_stream.encode_frame("BEGIN", descriptor))
+                    with self._images.path(job.raw).open("rb") as file:
+                        for index in range(descriptor["chunk_count"]):
+                            self._check_stop()
+                            data = file.read(descriptor["chunk_bytes"])
+                            publisher.send(q2_stream.encode_frame("CHUNK", descriptor, data=data, index=index))
+                self._check_stop()
+                self._publisher(state.gateway_id, marker=True).send(q2_stream.encode_frame("END", descriptor))
+        except DownloadCancelled:
+            raise
         except Exception as error:
-            logging.warning("Salida Q2 %s pendiente: %s", item.message_id, error)
-            self._wake.wait(self._retry_seconds)
-            return
-        with self._lock:
-            if self._outbox.contains(item.key) and not self._stopping.is_set():
-                self._commit(item.client_id, dict(type="OUTPUT_CONFIRMED", msg_id=item.message_id,
-                                                  destination=item.destination))
-            settled = not self._outbox.contains(item.key)
-        if settled and item.body_ref is not None:
-            self._payloads.delete(item.body_ref)
+            # No publication record is written until every send was confirmed.
+            raise CacheUnavailable(f"Publicacion pendiente: {error}") from error
+        self._commit(client_id, dict(type="OUTPUT_PUBLISHED", job_id=job_id))
 
-    def _run_job(self, client_id, job):
-        job_id = job["job_id"]
-        with self._lock:
-            if self._closing(client_id) or self._stopping.is_set():
-                return
-            state = self._clients[client_id]
-            gateway_id, recovered = state.gateway_id, job_id in state.recovered
-        if recovered:
-            reply = self._status.lookup(client_id, gateway_id, job_id, self._results_queue(gateway_id))
-            with self._lock:
-                if self._closing(client_id) or self._stopping.is_set():
-                    return
-                if reply["status"] == "RESOLVED":
-                    self._commit(client_id, dict(type="JOB_RESOLVED", job_id=job_id, outcome=reply["outcome"]))
-                    return
-                if reply["status"] == "CLIENT_DONE":
-                    self._client_done(client_id, gateway_id, f"gateway_{gateway_id}:done")
-                    return
-                if reply["status"] != "MISSING":
-                    state.suspended = True
-                    return
-        reference = None
-        try:
-            data = self._download_image(job["image_url"], stop_event=self._cancelled)
-            chunks = result_chunks(client_id, gateway_id, job_id, job["name"], job["url"],
-                                   data, self._max_result_bytes)
-            reference = self._payloads.save(client_id, job_id + ":q2", chunks)
-            output = dict(destination=f"{self._results_prefix}.{gateway_id}", msg_id=job_id + ":q2", body_ref=reference)
-            record = dict(type="IMAGE_COMPLETED", job_id=job_id, outcome="success", outputs=[output])
-        except (DownloadError, OversizedResult) as error:
-            reason = str(error)[:256] or type(error).__name__
-            body = internal.encode_q2_outcome(client_id, gateway_id, job_id, "skip", reason=reason)
-            if len(body) > self._max_result_bytes:
-                raise ValueError("El descarte Q2 no cabe en MAX_RESULT_BYTES")
-            record = dict(type="IMAGE_COMPLETED", job_id=job_id, outcome="skip", reason=reason,
-                          outputs=[dict(destination=f"{self._results_prefix}.{gateway_id}",
-                                        msg_id=job_id + ":q2", body=body.decode("utf-8"))])
-        with self._lock:
-            if not self._closing(client_id) and not self._stopping.is_set():
-                self._commit(client_id, record)
-                reference = None
+    def _cleanup_settled(self):
+        live = {job.raw["path"] for state in self._clients.values() for job in state.jobs.values()
+                if job.raw is not None and not job.settled}
+        for state in self._clients.values():
+            for job in state.jobs.values():
+                if job.settled and job.raw is not None:
+                    if job.raw["path"] not in live:
+                        self._images.delete(job.raw)
+                    job.raw = None
+
+    def _resolve(self, client_id, job_id, outcome):
+        job = self._clients[client_id].jobs[job_id]
+        reference = job.raw
+        self._commit(client_id, dict(type="CACHE_PUBLICATION_CONFIRMED", job_id=job_id, outcome=outcome))
         if reference is not None:
-            self._payloads.delete(reference)
+            still_used = any(other.raw is not None and not other.settled and other.raw["path"] == reference["path"]
+                             for state in self._clients.values() for other in state.jobs.values())
+            if not still_used:
+                self._images.delete(reference)
+            # Keep the historical reference in the journal; no need to repeat
+            # deletion/fsync for every previously completed job at each result.
+            job.raw = None
+
+    def _run_job(self, client_id, job_id):
+        state, job = self._clients[client_id], self._clients[client_id].jobs[job_id]
+        self._check_stop()
+        description = {key: job.description[key] for key in ("name", "article_url", "image_url")}
+        if not job.registered:
+            # Registration is also an idempotent lookup. Do it after every
+            # restart so a duplicate input cannot bypass description validation.
+            status = self._cache.register(client_id, job_id, description)
+            job.registered = True
+        else:
+            status = self._cache.get_job(client_id, job_id)
+            if status.get("owner_id") is None:
+                status = self._cache.register(client_id, job_id, description)
+        publication = status.get("publication_state", "UNCONFIRMED")
+        evidence = status.get("evidence")
+        if publication == "PUBLISHED_TO_GATEWAY_QUEUE":
+            if job.selected is not None and evidence != q2_stream.publication_evidence(job.selected):
+                raise ValueError("La publicacion del cache no coincide con el resultado privado")
+            self._resolve(client_id, job_id, evidence["outcome"])
+            return
+        if status.get("owner_id") != self.downloader_id:
+            job.retry_at = self._clock() + self._retry_seconds
+            return
+        if job.selected is not None:
+            expected = q2_stream.publication_evidence(job.selected)
+            if evidence is not None and evidence != expected:
+                raise ValueError("La evidencia de publicacion no coincide con el resultado privado")
+            if not job.output_published:
+                self._send_result(client_id, job_id, publication == "BODY_PUBLISHED")
+            self._cache.published(client_id, job_id, expected)
+            self._resolve(client_id, job_id, job.selected["outcome"])
+            return
+        if publication == "BODY_PUBLISHED":
+            raise ValueError("Evidencia de publicacion sin RESULT_READY privado")
+        if job.raw is not None:
+            if not job.cached:
+                self._cache.set_image(client_id, job_id, job.description["image_url"], job.raw)
+                job.cached = True
+            self._select(client_id, job_id)
+            return
+        if job.attempts >= MAX_ATTEMPTS:
+            self._select(client_id, job_id, reason="wikimedia_attempts_exhausted")
+            return
+        image_url = job.description["image_url"]
+        if not isinstance(image_url, str) or not image_url.strip():
+            self._select(client_id, job_id, reason="invalid_image_url")
+            return
+        reference = self._cache.get_image(client_id, job_id, image_url)
+        if reference is not None:
+            self._commit(client_id, dict(type="RAW_IMAGE_READY", job_id=job_id, reference=reference, cached=True))
+            return
+        if self._clock() < job.next_attempt_at:
+            return
+        try:
+            self._images.check_space()
+        except OSError as error:
+            # Admission failure precedes HTTP_STARTED. Retain the job and
+            # retry when disk space returns without spending the origin budget.
+            raise CacheUnavailable(f"Almacenamiento local sin capacidad: {error}") from error
+        self._commit(client_id, dict(type="WIKIMEDIA_ATTEMPT_STARTED", job_id=job_id,
+                                     attempt=job.attempts + 1, started_at=self._clock()))
+        try:
+            reference = self._download_image(image_url, store=self._images, stop_event=self._stopping)
+        except OSError as error:
+            # A known local-write failure is not an interrupted origin request.
+            # Preserve that distinction through restart, including attempt five.
+            self._commit(client_id, dict(type="INFRASTRUCTURE_FAILED", job_id=job_id, reason=str(error)[:256]))
+            raise
+        except DownloadError as error:
+            self._failed_attempt(client_id, job_id, str(error))
+            if not error.retryable:
+                self._select(client_id, job_id, reason=str(error)[:256] or "invalid_image")
+            elif job.attempts == MAX_ATTEMPTS:
+                self._select(client_id, job_id, reason="wikimedia_attempts_exhausted")
+            return
+        self._commit(client_id, dict(type="RAW_IMAGE_READY", job_id=job_id, reference=reference, cached=False))
 
     def _work_once(self):
-        self._finish_closing()
         with self._lock:
             if self._stopping.is_set():
                 return False
-            item = self._outbox.peek()
-            work = None
-            if item is not None:
-                client_id = item.client_id
-            else:
-                for client_id, state in self._clients.items():
-                    if not state.closing and not state.suspended:
-                        job = next((job for job_id, job in state.jobs.items() if job_id not in state.decisions), None)
-                        if job is not None:
-                            work = client_id, job
-                            break
-                if work is None:
-                    return False
-            self._active = client_id
-            self._cancelled = threading.Event()
+            now = self._clock()
+            pending = [(client_id, job_id, job) for client_id, state in self._clients.items()
+                       for job_id, job in state.jobs.items() if not job.settled]
+            # Keep only one active file/result. HTTP backoff jobs have no file,
+            # so another eligible job may run while their deadlines are pending.
+            retained = [item for item in pending if item[2].raw is not None or item[2].selected is not None]
+            candidates = retained if retained else pending
+            work = next((item for item in candidates if item[2].retry_at <= now and
+                         (item[2].raw is not None or item[2].selected is not None or item[2].next_attempt_at <= now)), None)
+        if work is None:
+            return False
+        client_id, job_id, job = work
         try:
-            if item is not None:
-                self._publish_pending(item)
-            else:
-                self._run_job(*work)
-            return True
-        except DownloadCancelled:
-            with self._lock:
-                if not self._closing(client_id) and not self._stopping.is_set():
-                    raise
-            return True
-        finally:
-            with self._lock:
-                self._active = None
+            self._run_job(client_id, job_id)
+        except CacheUnavailable as error:
+            logging.warning("Q2 %s/%s pendiente: %s", client_id, job_id, error)
+            job.retry_at = self._clock() + self._retry_seconds
+        return True
 
     def _work_loop(self):
         try:
             while not self._stopping.is_set():
                 self._wake.clear()
                 if not self._work_once():
-                    self._wake.wait(0.2)
-            if self._error is None:
-                self._finish_closing()
+                    self._wake.wait(min(self._retry_seconds, 0.5))
+        except DownloadCancelled:
+            if not self._stopping.is_set():
+                self._fail(RuntimeError("Descarga cancelada sin detener el worker"))
         except Exception as error:
             self._fail(error)
         finally:
-            for publisher in self._results_queues.values():
+            for publisher in [*self._results_queues.values(), *self._marker_queues.values()]:
+                publisher.close()
+            publisher = getattr(self._cache, "publisher", None)
+            if publisher is not None:
                 publisher.close()

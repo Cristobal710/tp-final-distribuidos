@@ -11,13 +11,10 @@ ENV PYTHONUNBUFFERED=1 \
     GATEWAY_ID=0 \
     RABBITMQ_HOST=rabbitmq \
     CLASSIFICATION_QUEUE=clasificacion \
-    CLASSIFIER_CONTROL_EXCHANGE=control_clasificador \
-    FILTER_CONTROL_EXCHANGE=control_filter_biography \
-    DOWNLOADER_CONTROL_EXCHANGE=control_image_downloader \
     RESULTS_QUEUE_PREFIX=resultados \
     CLASSIFIER_AMOUNT=1 \
-    FILTER_BIOGRAPHY_AMOUNT=1 \
-    IMAGE_DOWNLOADER_AMOUNT=1 \
+    Q2_SPOOL_DIR=/data/q2_spool \
+    GATEWAY_MAX_IMAGE_SENDERS=2 \
     COMPARATOR_AMOUNT=1
 
 COPY common ./common

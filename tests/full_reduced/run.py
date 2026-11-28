@@ -17,7 +17,7 @@ from compare import compare_query, read_rows
 from hashes import digest_of
 from tests.full_suite.monitor import require_running
 from tests.q2_images import validate_images
-from tests.runtime_config import isolate_state, expected_consumers as consumer_counts, expected_controls
+from tests.runtime_config import isolate_state, expected_consumers as consumer_counts, expected_controls, mount_target
 
 
 parser = argparse.ArgumentParser(description='Run all tests and Q1–Q5 for two 15-article clients.')
@@ -38,7 +38,7 @@ project = f'tpreduced{run_id.replace("-", "")}'
 base = json.loads(subprocess.check_output(['docker', 'compose', '-f', str(root / 'docker-compose.yaml'),
                                           '-f', str(root / 'docker-compose.subsets.yaml'),
                                           'config', '--format', 'json']))
-services = base['services']
+services = {name: service for name, service in base['services'].items() if not service.get('profiles')}
 for name, service in services.items():
     service['image'] = service.get('image', f"{base['name']}-{name}")
     for key in ('container_name', 'ports', 'networks'):
@@ -47,7 +47,7 @@ for name, service in services.items():
         service['user'] = f'{os.getuid()}:{os.getgid()}'
         service['environment'].update(PYTHONPATH='/instrument:/app',
                                       Q2_HTTP_TRACE=f'/test_artifacts/http-{name}.jsonl')
-        service['volumes'] = [f'{cache}:/cache/q2', f'{root / "tests/q2_live"}:/instrument:ro',
+        service['volumes'] = [f'{root / "tests/q2_live"}:/instrument:ro',
                               f'{output}:/test_artifacts']
     if name.startswith('client_'):
         (output / name).mkdir()
@@ -55,6 +55,11 @@ for name, service in services.items():
         service['volumes'] = [f'{root / "datasets"}:/datasets:ro', f'{output / name}:/results']
         service['user'] = f'{os.getuid()}:{os.getgid()}'
 isolate_state(services, output)
+for name, service in services.items():
+    if name.startswith('image_cache_'):
+        service['volumes'] = [volume for volume in service.get('volumes', [])
+                              if mount_target(volume) != '/data/cache']
+        service['volumes'].append(f'{cache}:/data/cache')
 compose_path = output / 'compose.json'
 compose_path.write_text(json.dumps({'services': services}, indent=2))
 compose = ['docker', 'compose', '-p', project, '-f', str(compose_path)]

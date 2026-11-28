@@ -53,7 +53,7 @@ class FullSuiteReferenceTest(unittest.TestCase):
             counts[str(query)] = len(rows)
         images = self.actual / "images"
         images.mkdir(exist_ok=True)
-        (images / f"{hashlib.sha256(self.image).hexdigest()}.bin").write_bytes(self.image)
+        (images / f"{hashlib.sha256(self.image).hexdigest()}.png").write_bytes(self.image)
         (self.actual / "summary.json").write_text(json.dumps({"sent_rows": 5, "all_done": True,
             "finished_queries": [1, 2, 3, 4, 5], "received_rows": counts}))
 

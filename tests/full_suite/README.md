@@ -50,7 +50,8 @@ Tambien se verifican los CRC de los miembros originales del ZIP antes de reutili
 
 Antes de iniciar la aplicacion, el oracle lee los archivos Parquet con PyArrow y acumula los resultados esperados
 en archivos JSONL. Ordena los archivos por bloques y combina esos bloques en disco para contar palabras y comparar
-resultados sin cargar toda la particion en memoria. La cache de imagenes de Q2 usa archivos `.img` con los bytes originales.
+resultados sin cargar toda la particion en memoria. La cache de Q2 conserva los bytes originales
+en blobs inmutables `blobs/<sha256>.bin`; el cliente los guarda como `images/<sha256>.png`.
 El oracle no importa los clasificadores ni funciones de consulta de produccion.
 Congela las stopwords de la imagen del Text processor, cuenta palabras
 distintas para Q5 y compara exactamente contra el promedio como fraccion entera. Verifica cobertura positiva de
@@ -62,16 +63,21 @@ esa regla se verifica con un caso pequeno de expectativa conocida.
 
 Q2 usa descargas HTTP reales tanto para el oracle como para los nodos. Se comparan SHA-256 y cantidad de bytes
 de cada archivo recibido. El oracle siempre descarga en vivo; los nodos pueden reutilizar su cache de imagenes.
-Los dos descargadores comparten `.cache/q2/`, montada en `/cache/q2`. Cada imagen se guarda en un archivo `.img`
-cuyo nombre es el SHA-256 de su URL. La cache no tiene TTL ni limite de capacidad; las descargas no tienen limite
-de tamanio por imagen ni de reintentos transitorios. Cada nodo descarga una imagen a la vez, hasta dos en total.
-Para forzar descargas nuevas en los nodos: `IMAGE_CACHE_DIR= make test-full`.
-Ambos usan `DOWNLOAD_INTERVAL_SECONDS` (`0` por defecto, sin espera fija entre intentos), configurable desde el host.
-El oracle no limita el tamanio de las imagenes ni la cantidad de reintentos transitorios. Respeta Retry-After
-y la espera exponencial hasta 60 segundos; el timeout de la etapa limita la duracion de la prueba.
-No hay servidor de imagenes grabadas. Se respeta Retry-After, por lo que una limitacion
-del servidor puede extender la ejecucion varios minutos. Una caida HTTP persistente, una imagen modificada o un
-resultado faltante hacen fallar la prueba; las expectativas nunca se ajustan a la salida de la aplicacion.
+Los descargadores conservan archivos y journals privados. Los nodos `image_cache` comparten el volumen
+de cache del proyecto aislado; Bully elige al lider y el bloqueo del volumen impide escritores simultaneos.
+Cada cache verifica e inicializa automaticamente su volumen vacio al arrancar. Los GET/SET usan RabbitMQ
+y los archivos de cache se transfieren por TCP. Los resultados llegan al gateway por BEGIN/CHUNK/END;
+END tambien se enruta a `q2_cache_requests` mediante el exchange `q2_result_markers`. El gateway entrega
+metadata y bytes crudos al cliente, sin emitir consultas de estado ni avisos internos de fin.
+
+No hay limite de tamanio total por imagen: lectura, hash y escritura usan buffers acotados. Cada downloader
+realiza como maximo cinco intentos HTTP, con esperas de 15, 30, 45 y 60 segundos; fallar el quinto produce SKIP.
+Los reintentos de cache/TCP/publicacion no consumen ese presupuesto. El oracle usa independientemente
+la misma cantidad y esperas para las descargas HTTP. `DOWNLOAD_INTERVAL_SECONDS` (`0` por defecto)
+permite agregar un intervalo minimo entre peticiones. Retry-After no reemplaza las esperas fijas.
+Cada ejecucion aislada usa una cache nueva salvo que el runner reducido reciba `--cache-dir`.
+No hay servidor de imagenes grabadas. Una imagen modificada entre la captura del oracle y la ejecucion
+o resultados faltantes hacen fallar la comparacion; las expectativas no se ajustan a la salida observada.
 
 ## Ejecucion y comparacion
 
@@ -102,12 +108,13 @@ Las opciones `--target-bytes` y `--images-per-language` permiten probar el runne
 directorio de artefactos. Una ejecucion reducida no reemplaza la prueba completa de 2 GB.
 
 `make test-reduced` corre los tests y el sistema completo con los dos subsets de 15 articulos, comparando
-Q1–Q5 y los bytes recibidos con los archivos `.img` de la cache. `make test-q2-live` verifica Q2 en una
+Q1–Q5 y verificando en streaming el hash y tamanio de los archivos recibidos. `make test-q2-live` verifica Q2 en una
 primera ejecucion con cache vacia y otra con cache cargada; la segunda no debe hacer pedidos HTTP.
 Sus runners estan en `tests/full_reduced/` y `tests/q2_live/`; los resultados se guardan en `.artifacts/`.
 Si las imagenes ya estan construidas, `python3 -m tests.full_reduced.run --no-build` y
 `python3 -m tests.q2_live.run --no-build` permiten reutilizarlas.
 Ambos aceptan `--timeout` para el plazo de los clientes (900 segundos por defecto); ese plazo de prueba
-no limita la cantidad de reintentos del descargador.
-El runner reducido acepta `--cache-dir /ruta/cache` para verificar el pipeline con imagenes ya descargadas
+es independiente del presupuesto fijo de cinco intentos HTTP del descargador.
+El runner reducido acepta `--cache-dir /ruta/cache` con un volumen de cache v2 valido y sin otro sistema usandolo,
+para verificar el pipeline con imagenes ya descargadas
 sin repetir los pedidos HTTP. Sin esa opcion, cada ejecucion reducida comienza con una cache vacia.

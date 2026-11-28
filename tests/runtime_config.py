@@ -20,6 +20,13 @@ def mount_target(volume):
 
 def isolate_state(services, run_directory):
     for name, service in services.items():
+        if name.startswith('image_cache_'):
+            directory = Path(run_directory) / 'state' / 'q2_cache'
+            directory.mkdir(parents=True, exist_ok=True)
+            service['volumes'] = [volume for volume in service.get('volumes', [])
+                                  if mount_target(volume) != '/data/cache']
+            service['volumes'].append(f'{directory}:/data/cache')
+            service['user'] = f'{os.getuid()}:{os.getgid()}'
         if any(name.startswith(group + "_") for group in (*GROUP_QUEUES, *SHARDED_QUEUES)):
             directory = Path(run_directory) / "state" / name
             directory.mkdir(parents=True, exist_ok=True)
@@ -32,6 +39,8 @@ def expected_consumers(services):
     expected = {queue: count_group(services, group) for group, queue in GROUP_QUEUES.items() if count_group(services, group)}
     if "gateway" in services:
         expected["resultados.0"] = 1
+    if count_group(services, 'image_cache'):
+        expected['q2_cache_requests'] = 1
     for group, queues in SHARDED_QUEUES.items():
         for index in range(count_group(services, group)):
             expected.update({f"{queue}.{index}": 1 for queue in queues})

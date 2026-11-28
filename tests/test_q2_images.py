@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.q2_images import cached_image_path, validate_images
 
@@ -17,7 +18,7 @@ class Q2ImageValidationTest(unittest.TestCase):
         self.images = self.actual / "images"
         self.images.mkdir(parents=True)
         self.cache = self.root / "cache"
-        self.cache.mkdir()
+        (self.cache / "blobs").mkdir(parents=True)
         self.expected = self.root / "q2.csv"
         self.article_url = "https://wiki/person"
         self.image_url = "https://images/person.png"
@@ -28,9 +29,9 @@ class Q2ImageValidationTest(unittest.TestCase):
 
     def save_image(self, data):
         digest = hashlib.sha256(data).hexdigest()
-        received = self.images / f"{digest}.bin"
+        received = self.images / f"{digest}.png"
         received.write_bytes(data)
-        cached = cached_image_path(self.cache, self.image_url)
+        cached = cached_image_path(self.cache, digest)
         cached.write_bytes(data)
         row = ["Person", self.article_url, digest, len(data)]
         (self.actual / "q2.jsonl").write_text(json.dumps(row) + "\n")
@@ -38,8 +39,9 @@ class Q2ImageValidationTest(unittest.TestCase):
 
     def test_raw_file_cache_matches_large_received_image(self):
         self.save_image(b"image bytes" * 104858)
-        self.assertEqual(validate_images(self.actual, self.expected, self.cache),
-                         {"passed": True, "images_checked": 1, "problems": []})
+        with patch.object(Path, "read_bytes", side_effect=AssertionError("Whole-image read")):
+            self.assertEqual(validate_images(self.actual, self.expected, self.cache),
+                             {"passed": True, "images_checked": 1, "problems": []})
 
     def test_corrupt_or_missing_cache_file_fails(self):
         _, cached, _ = self.save_image(b"original")

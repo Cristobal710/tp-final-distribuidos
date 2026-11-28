@@ -19,6 +19,7 @@ class MsgType(IntEnum):
     QUERY_DONE = 4
     ALL_DONE = 5
     ERROR = 6
+    Q2_IMAGE = 7
 
 
 class ProtocolError(Exception):
@@ -74,8 +75,9 @@ def parse_header(header):
         msg_type = MsgType(msg_type)
     except ValueError as e:
         raise ProtocolError(f"Tipo de mensaje desconocido: {msg_type}") from e
-    if size > MAX_VALUE_SIZE:
-        raise ProtocolError(f"Mensaje de {size} bytes, el máximo es {MAX_VALUE_SIZE}")
+    limit = 64 * 1024 if msg_type == MsgType.Q2_IMAGE else MAX_VALUE_SIZE
+    if size > limit:
+        raise ProtocolError(f"Mensaje de {size} bytes, el máximo es {limit}")
     return msg_type, size
 
 

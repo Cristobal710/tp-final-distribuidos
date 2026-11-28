@@ -1,5 +1,4 @@
 import csv
-import hashlib
 import json
 import os
 import socket
@@ -12,11 +11,9 @@ from pathlib import Path
 
 import pika
 
-from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ, declare_control_queues
-from common.protocol import external, internal
+from common.middleware import MessageMiddlewareQueueRabbitMQ
+from common.protocol import external, internal, image_stream, q2_stream
 from common.protocol.articles import Article
-from common.publisher import ReconnectingPublisher
-from completion_notifier import CompletionNotifier
 from results import Results
 
 
@@ -25,20 +22,12 @@ def main():
     output = Path('/test_artifacts') / phase
     output.mkdir(exist_ok=True)
     classifier_amount = int(os.environ['CLASSIFIER_AMOUNT'])
-    downloader_amount = int(os.environ['IMAGE_DOWNLOADER_AMOUNT'])
     connection = pika.BlockingConnection(pika.ConnectionParameters(host='rabbitmq', heartbeat=60))
     channel = connection.channel()
     channel.confirm_delivery()
     channel.queue_declare(queue='clasificacion', durable=True)
-    exchange = 'control_image_downloader'
-    declare_control_queues('rabbitmq', exchange, downloader_amount)
-    notifier = CompletionNotifier(0, {
-        f'{exchange}.{i}': ReconnectingPublisher(
-            lambda i=i: MessageMiddlewareExchangeRabbitMQ('rabbitmq', exchange, [f'{exchange}.{i}']))
-        for i in range(downloader_amount)})
     gateway = Results(lambda: MessageMiddlewareQueueRabbitMQ('rabbitmq', 'resultados.0'),
-                      {1: classifier_amount, 2: classifier_amount, 3: 1, 4: 1, 5: 1}, notifier,
-                      downloader_amount=downloader_amount)
+                      {1: classifier_amount, 2: classifier_amount, 3: 1, 4: 1, 5: 1})
     clients, sockets, threads, completed, failures = {}, [], [], {}, []
     started = time.monotonic()
 
@@ -46,12 +35,16 @@ def main():
         try:
             while True:
                 kind, value = external.receive_message(sock)
-                if kind == external.MsgType.RESULTS and value['query'] == 2:
-                    for name, url, values in value['rows']:
-                        data = bytes(values)
-                        digest = hashlib.sha256(data).hexdigest()
-                        (output / f'{digest}.bin').write_bytes(data)
-                        clients[client]['actual'].append([name, url, digest, len(data)])
+                if kind == external.MsgType.Q2_IMAGE:
+                    q2_stream.validate_descriptor(value)
+                    digest, size = value['sha256'], value['size']
+                    temporary = output / f'{client}-{digest}.part'
+                    try:
+                        image_stream.receive_file(sock, temporary, size, digest)
+                        os.replace(temporary, output / f'{digest}.png')
+                    finally:
+                        temporary.unlink(missing_ok=True)
+                    clients[client]['actual'].append([value['name'], value['article_url'], digest, size])
                 elif kind == external.MsgType.QUERY_DONE and value['query'] == 2:
                     completed[client].set()
                     return

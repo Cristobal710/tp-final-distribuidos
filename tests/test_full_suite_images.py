@@ -28,17 +28,17 @@ class FullSuiteImagesTest(unittest.TestCase):
         stop.wait.return_value = False
         return stop
 
-    def test_transient_failures_retry_past_previous_cap_and_preserve_large_image(self):
+    def test_transient_failures_allow_success_on_fifth_attempt_and_preserve_large_image(self):
         data = b"x" * (1048576 + 1)
         stop = self.stop_event()
-        failures = [requests.ConnectionError("unavailable")] * 8
+        failures = [requests.ConnectionError("unavailable")] * 4
         with patch("tests.full_suite.images.requests.get", side_effect=failures + [self.response(data)]) as get, \
                 patch("tests.full_suite.images.THROTTLE"), contextlib.redirect_stdout(io.StringIO()):
             result = snapshot_image("https://images/person", stop_event=stop)
         self.assertTrue(result["success"])
         self.assertEqual((result["bytes"], result["sha256"]), (len(data), hashlib.sha256(data).hexdigest()))
-        self.assertEqual(get.call_count, 9)
-        self.assertEqual([call.args[0] for call in stop.wait.call_args_list], [1, 2, 4, 8, 16, 32, 60, 60])
+        self.assertEqual(get.call_count, 5)
+        self.assertEqual([call.args[0] for call in stop.wait.call_args_list], [15, 30, 45, 60])
 
     def test_http_rate_limits_and_server_errors_retry_until_success(self):
         for status in (429, 503):
@@ -50,7 +50,7 @@ class FullSuiteImagesTest(unittest.TestCase):
                         patch("tests.full_suite.images.THROTTLE"), contextlib.redirect_stdout(io.StringIO()):
                     self.assertTrue(snapshot_image("https://images/person", stop_event=stop)["success"])
                 self.assertEqual(get.call_count, 5)
-                self.assertEqual(stop.wait.call_args_list[0].args, (600,))
+                self.assertEqual(stop.wait.call_args_list[0].args, (15,))
 
     def test_permanent_responses_are_not_retried(self):
         for options in ({"status": 404}, {"content_type": "text/html"}, {"data": b""}):
@@ -75,3 +75,12 @@ class FullSuiteImagesTest(unittest.TestCase):
         with patch("tests.full_suite.images.requests.get") as get, self.assertRaises(InterruptedError):
             snapshot_image("https://images/person", stop_event=stop)
         get.assert_not_called()
+
+    def test_reference_never_starts_a_sixth_attempt(self):
+        stop = self.stop_event()
+        with patch("tests.full_suite.images.requests.get", side_effect=requests.Timeout("timeout")) as get, \
+                patch("tests.full_suite.images.THROTTLE"), contextlib.redirect_stdout(io.StringIO()):
+            result = snapshot_image("https://images/person", stop_event=stop)
+        self.assertFalse(result["success"])
+        self.assertEqual(get.call_count, 5)
+        self.assertEqual([call.args[0] for call in stop.wait.call_args_list], [15, 30, 45, 60])

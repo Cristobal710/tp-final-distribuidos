@@ -92,10 +92,64 @@ def make_filter(case, directory=None, **options):
     return worker
 
 
+class FakeImageCache:
+    """Small in-process cache fake; production durability is tested separately."""
+    def __init__(self, store, requester_id=0):
+        from common.storage import ImageStore
+        self.store = store
+        self.blobs = ImageStore(store.directory.parent / "cache-images")
+        self.requester_id = requester_id
+        self.jobs, self.images = {}, {}
+        self.calls = []
+
+    def start(self):
+        pass
+
+    def close(self):
+        pass
+
+    def deliver(self, body):
+        return False
+
+    def get_job(self, client_id, job_id):
+        self.calls.append(("GET_JOB", client_id, job_id))
+        return dict(self.jobs.get((client_id, job_id), dict(status="JOB", owner_id=None,
+                                                         publication_state="UNCONFIRMED")))
+
+    def register(self, client_id, job_id, job):
+        key = (client_id, job_id)
+        if key not in self.jobs:
+            self.jobs[key] = dict(status="JOB", owner_id=self.requester_id,
+                                 publication_state="UNCONFIRMED", description=job)
+        elif self.jobs[key]["description"] != job:
+            raise ValueError("Conflicting registration")
+        return dict(self.jobs[key])
+
+    def get_image(self, client_id, job_id, image_url, **kwargs):
+        self.calls.append(("GET_IMAGE", client_id, job_id))
+        reference = self.images.get(image_url)
+        if reference is None:
+            return None
+        with self.blobs.path(reference).open("rb") as source:
+            return self.store.write_chunks(iter(lambda: source.read(65536), b""))
+
+    def set_image(self, client_id, job_id, image_url, reference):
+        self.calls.append(("SET_IMAGE", client_id, job_id))
+        with self.store.path(reference).open("rb") as source:
+            cached = self.blobs.write_chunks(iter(lambda: source.read(65536), b""))
+        self.images.setdefault(image_url, cached)
+        return dict(status="SET_OK")
+
+    def published(self, client_id, job_id, evidence):
+        self.calls.append(("PUBLISHED", client_id, job_id))
+        self.jobs[client_id, job_id].update(publication_state="PUBLISHED_TO_GATEWAY_QUEUE", evidence=evidence)
+        return dict(status="SET_OK")
+
+
 def make_downloader(case, directory=None, fetch=None, output=None, **options):
     import tempfile
     from pathlib import Path
-    from common.storage import JsonlRecoveryLog, PayloadStore
+    from common.storage import JsonlRecoveryLog, ImageStore
     from image_downloader import ImageDownloader
     if directory is None:
         temporary = tempfile.TemporaryDirectory()
@@ -103,14 +157,22 @@ def make_downloader(case, directory=None, fetch=None, output=None, **options):
         directory = temporary.name
     output = output if output is not None else OutputQueue()
     input_queue = ConsumerQueue()
-    options.setdefault("max_result_bytes", 10000)
+    images = ImageStore(Path(directory) / "images")
+    requester_id = options.pop("requester_id", 0)
+    cache = options.pop("cache", None) or FakeImageCache(images, requester_id)
+    cache.store = images
     options.setdefault("retry_seconds", 0.001)
-    worker = ImageDownloader(0, lambda: input_queue, lambda: ConsumerQueue(), lambda gateway: output,
-                             fetch or (lambda url, **kwargs: bytes(range(256))),
-                             JsonlRecoveryLog(Path(directory) / "journal"), PayloadStore(Path(directory) / "payloads"),
-                             **options)
+    options.setdefault("chunk_bytes", 64)
+
+    def fetch_file(url, *, store, **kwargs):
+        result = fetch(url, store=store, **kwargs) if fetch is not None else bytes(range(256))
+        return store.write_chunks([result]) if isinstance(result, bytes) else result
+
+    worker = ImageDownloader(cache.requester_id, lambda: input_queue, lambda: ConsumerQueue(), lambda gateway: output,
+                             fetch_file, JsonlRecoveryLog(Path(directory) / "journal"), images,
+                             cache=cache, open_marker_queue=lambda gateway: output, **options)
     worker.recover()
-    worker.test_input, worker.test_output = input_queue, output
+    worker.test_input, worker.test_output, worker.test_cache = input_queue, output, cache
     return worker
 
 

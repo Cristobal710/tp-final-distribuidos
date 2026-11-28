@@ -24,14 +24,15 @@ scripts = Path(__file__).resolve().parent
 run_id = datetime.now(timezone(timedelta(hours=-3))).strftime('%Y%m%d-%H%M%S')
 output = root / '.artifacts/q2-live' / run_id
 output.mkdir(parents=True)
-cache = output / 'cache'
-cache.mkdir()
+cache = output / 'state' / 'q2_cache'
+cache.mkdir(parents=True)
 project = f'tpq2{run_id.replace("-", "")}'
 base = json.loads(subprocess.check_output(['docker', 'compose', '-f', str(root / 'docker-compose.yaml'),
                                           'config', '--format', 'json']))
 interval = float(base['services']['image_downloader_0']['environment']['DOWNLOAD_INTERVAL_SECONDS'])
-names = ['rabbitmq'] + [f'{kind}_{index}' for kind in ('classifier', 'filter_biography', 'image_downloader')
-                         for index in range(2)]
+names = (['rabbitmq'] + [f'{kind}_{index}' for kind in ('classifier', 'filter_biography', 'image_downloader')
+                         for index in range(2)] + [f'image_cache_{index}' for index in range(3)]
+         + [f'monitor_{index}' for index in range(3)])
 services = {}
 for name in names:
     group = name.rsplit('_', 1)[0]
@@ -39,6 +40,13 @@ for name in names:
     if group in ('classifier', 'filter_biography', 'image_downloader'):
         service['environment'][group.upper() + '_ID'] = name.rsplit('_', 1)[1]
         service['environment'][group.upper() + '_AMOUNT'] = '2'
+    if group == 'image_cache':
+        service['environment'].update(IMAGE_CACHE_ID=name.rsplit('_', 1)[1], IMAGE_CACHE_AMOUNT='3',
+                                      IMAGE_DOWNLOADER_AMOUNT='2')
+    if group == 'monitor':
+        service['environment'].update(MONITOR_ID=name.rsplit('_', 1)[1], MONITOR_AMOUNT='3',
+                                      WATCHED_NODES=','.join(item for item in names if item != 'rabbitmq'
+                                                            and not item.startswith('monitor_')))
     service.pop('container_name', None)
     service.pop('ports', None)
     service.pop('networks', None)
@@ -46,16 +54,17 @@ for name in names:
     if name.startswith('image_downloader'):
         service['user'] = f'{os.getuid()}:{os.getgid()}'
         service['image'] = 'tp-q2-live-downloader'
-        service['environment'].update(DOWNLOAD_INTERVAL_SECONDS=str(interval), IMAGE_CACHE_DIR='/cache/q2',
+        service['environment'].update(DOWNLOAD_INTERVAL_SECONDS=str(interval),
                                       PYTHONPATH='/instrument:/app', Q2_HTTP_TRACE=f'/test_artifacts/http-{name}.jsonl')
-        service['volumes'] = [f'{cache}:/cache/q2', f'{scripts}:/instrument:ro', f'{output}:/test_artifacts']
+        service['volumes'] = [f'{scripts}:/instrument:ro', f'{output}:/test_artifacts']
     services[name] = service
 isolate_state(services, output)
 services['driver'] = {
     'image': 'tp-q2-live-downloader', 'entrypoint': ['python3', '/instrument/driver.py'],
     'environment': {'PYTHONPATH': '/repo:/repo/src:/repo/src/gateway', 'PYTHONUNBUFFERED': '1',
                     'Q2_TEST_TIMEOUT_SECONDS': str(arguments.timeout), 'CLASSIFIER_AMOUNT': '2', 'IMAGE_DOWNLOADER_AMOUNT': '2'},
-    'volumes': [f'{root}:/repo:ro', f'{scripts}:/instrument:ro', f'{output}:/test_artifacts'],
+    'volumes': [f'{root}:/repo:ro', f'{scripts}:/instrument:ro', f'{output}:/test_artifacts', f'{cache}:/cache:ro'],
+    'user': f'{os.getuid()}:{os.getgid()}',
     'profiles': ['test'],
 }
 compose_path = output / 'compose.json'
@@ -116,7 +125,7 @@ try:
     report['request_gaps_seconds'] = gaps
     report['throttle_passed'] = all(gap >= max(0, interval - 0.05) for intervals in gaps.values() for gap in intervals)
     cache_check = subprocess.run(compose + ['run', '--rm', '--no-deps', '-T', '--entrypoint', 'python3',
-                                            'image_downloader_0', '/instrument/cache_check.py'], timeout=30)
+                                            'driver', '/instrument/cache_check.py'], timeout=30)
     report['cache_check'] = json.loads((output / 'warm-cache-check.json').read_text())
     if cache_check.returncode != 0 or not report['cache_check']['passed']:
         raise AssertionError('Cache reuse validation failed; see warm-cache-check.json')
@@ -126,12 +135,13 @@ try:
         report['warm'] = json.loads((output / 'warm/report.json').read_text())
         report['warm_http_requests'] = sum(event['event'] == 'start' for events in trace_events().values()
                                           for event in events) - report['cold_http_requests']
-        snapshot = {item['url']: [item['sha256'], item['bytes']] for item in report['cache_check']['images']}
-        expected_warm = {url: snapshot[client['image_urls'][url]] for client in report['cold']['clients'].values()
-                         for _, url, _, _ in client['actual']}
-        warm_rows = {row[1]: row[2:] for client in report['warm']['clients'].values() for row in client['actual']}
+        observed = {}
+        for item in report['cache_check']['images']:
+            observed.setdefault(item['url'], set()).add((item['sha256'], item['bytes']))
+        warm_match = all(tuple(row[2:]) in observed[client['image_urls'][row[1]]]
+                         for client in report['warm']['clients'].values() for row in client['actual'])
         report['cache_passed'] = (report['cold_http_requests'] > 0
-                                  and report['warm_http_requests'] == 0 and expected_warm == warm_rows)
+                                  and report['warm_http_requests'] == 0 and warm_match)
         report['passed'] = warm.returncode == 0 and report['cache_passed'] and report['throttle_passed']
     print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
 except Exception as error:

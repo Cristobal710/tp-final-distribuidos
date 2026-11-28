@@ -40,6 +40,7 @@ services:
       FILTER_BIOGRAPHY_AMOUNT: {FILTER_BIOGRAPHY_AMOUNT}
       IMAGE_DOWNLOADER_AMOUNT: {IMAGE_DOWNLOADER_AMOUNT}
       COMPARATOR_AMOUNT: {COMPARATOR_AMOUNT}
+      IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
 
 """
 
@@ -74,13 +75,23 @@ FOOTER = """  client_0:
 """
 
 IMAGE_DOWNLOADER_EXTRA = """      DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
-      IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR-/cache/q2}
+      IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
+"""
+
+CACHE_EXTRA = """      CACHE_DATA_DIR: /data/cache
+      CACHE_REQUIRE_MOUNT: 1
+      CACHE_ELECTION_PORT: 9001
+      IMAGE_TRANSFER_PORT: 9100
+      IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
+    volumes:
+      - ./.state/q2_cache:/data/cache
 """
 
 NODES = [
     ("classifier", ["CLASSIFIER_AMOUNT"], ""),
     ("filter_biography", ["FILTER_BIOGRAPHY_AMOUNT"], ""),
     ("image_downloader", ["IMAGE_DOWNLOADER_AMOUNT"], IMAGE_DOWNLOADER_EXTRA),
+    ("image_cache", ["IMAGE_CACHE_AMOUNT", "IMAGE_DOWNLOADER_AMOUNT"], CACHE_EXTRA),
     ("text_processor", ["TEXT_PROCESSOR_AMOUNT", "CLASSIFIER_AMOUNT", "WORD_COUNTER_AMOUNT", "AVERAGE_AMOUNT",
                         "COMPARATOR_AMOUNT"], ""),
     ("average", ["AVERAGE_AMOUNT", "TEXT_PROCESSOR_AMOUNT", "COMPARATOR_AMOUNT"], ""),
@@ -115,8 +126,6 @@ def service(name, index, amounts, extra, counts):
                   "      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}\n"
                   "    volumes:\n"
                   f"      - ./.state/{name}_{index}:/data\n")
-        if name == "image_downloader":
-            extra += "      - ./.cache/q2:/cache/q2\n"
     variables = "".join(f"      {amount}: {counts[amount]}\n" for amount in amounts)
     return (f"  {name}_{index}:\n"
             f"    build:\n"

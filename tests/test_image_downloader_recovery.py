@@ -1,233 +1,284 @@
+import errno
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from common.protocol import internal
+from cache_client import CacheUnavailable
+from common.protocol import internal, q2_stream
 from common.storage import JsonlRecoveryLog
-from download import DownloadCancelled, DownloadError
+from download import DownloadCancelled, DownloadError, RetryableDownloadError
 from tests.q2_fakes import drain_downloader, image_request, make_downloader, noop
 
 
+class Clock:
+    def __init__(self):
+        self.now = 1000
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, value):
+        self.now += value
+
+
 class DownloaderRecoveryTest(unittest.TestCase):
-    def test_accept_ack_precedes_http_and_slots_wait_for_confirmation(self):
-        worker = make_downloader(self)
-        for index in range(2):
-            worker.test_input.deliver(worker, image_request(bio=f"b{index}:b"))
-        self.assertEqual(worker.test_input.acks, 2)
-        self.assertFalse(worker.can_accept())
-        worker._work_once()
-        self.assertFalse(worker.can_accept())
-        self.assertEqual(len(worker._outbox.items()), 1)
-        worker._work_once()
-        self.assertTrue(worker.can_accept())
-        drain_downloader(worker)
-        self.assertEqual(len(worker.test_output.messages), 2)
+    def setUp(self):
+        self.clock = Clock()
 
-    def test_confirm_every_job_before_releasing_request_and_keep_distinct_duplicate_urls(self):
-        worker = make_downloader(self, max_pending_batches=1)
-        worker._on_message(image_request(positions=(2, 3)), noop, noop)
+    def make(self, directory=None, **options):
+        return make_downloader(self, directory, clock=self.clock, **options)
+
+    def frames(self, worker):
+        return [q2_stream.decode_frame(body) for body in worker.test_output.messages]
+
+    def job(self, worker, job_id="b0:b:i0"):
+        return worker._clients["c1"].jobs[job_id]
+
+    def prepare_result(self, worker):
+        worker._on_message(image_request(), noop, noop)
         worker._work_once()
         worker._work_once()
-        self.assertFalse(worker.can_accept())
-        drain_downloader(worker)
-        self.assertTrue(worker.can_accept())
-        self.assertEqual([v["msg_id"] for v in worker.test_output.decoded()], ["b0:b:i2:q2", "b0:b:i3:q2"])
+        self.assertIsNotNone(self.job(worker).selected)
 
-    def test_recovered_unfinished_resolved_never_downloads_and_missing_downloads_after_lookup(self):
-        for status in ("RESOLVED", "MISSING", "UNKNOWN_CLIENT", "FAILED"):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
-                worker = make_downloader(self, directory)
-                worker._on_message(image_request(), noop, noop)
-                events = []
-                recovered = make_downloader(self, directory, fetch=lambda url, **kw: (events.append("download"), b"new")[1])
-                recovered._status.lookup = Mock(side_effect=lambda *a: (events.append("status"), dict(status=status, outcome="skip"))[1])
-                drain_downloader(recovered)
-                self.assertEqual(events, ["status", "download"] if status == "MISSING" else ["status"])
-                records = [r for _, r in JsonlRecoveryLog(Path(directory) / "journal").recover()]
-                if status == "RESOLVED":
-                    self.assertEqual(records[-1]["type"], "JOB_RESOLVED")
-                    self.assertEqual(recovered._clients["c1"].unsettled_requests, set())
-                    self.assertTrue(recovered.can_accept())
-                if status in ("UNKNOWN_CLIENT", "FAILED"):
-                    self.assertTrue(recovered._clients["c1"].suspended)
-                    self.assertNotIn("b0:b:i0", recovered._clients["c1"].decisions)
-
-    def test_saved_success_and_skip_retry_directly_with_exact_bytes(self):
-        for skip in (False, True):
-            with self.subTest(skip=skip), tempfile.TemporaryDirectory() as directory:
-                fetch = Mock(side_effect=DownloadError("http_404")) if skip else Mock(return_value=b"original")
-                worker = make_downloader(self, directory, fetch=fetch)
-                worker._on_message(image_request(), noop, noop)
-                worker._work_once()
-                item = worker._outbox.peek()
-                saved = item.body if item.body is not None else worker._payloads.read(item.body_ref)
-                restarted = make_downloader(self, directory, fetch=Mock(side_effect=AssertionError("HTTP")))
-                restarted._status.lookup = Mock(side_effect=AssertionError("lookup"))
-                drain_downloader(restarted)
-                self.assertEqual(restarted.test_output.messages, [saved])
-                restarted._download_image.assert_not_called()
-                restarted._status.lookup.assert_not_called()
-                self.assertTrue(restarted.can_accept())
-                self.assertFalse(list((Path(directory) / "payloads").glob("*/*.json")))
-                again = make_downloader(self, directory, fetch=Mock(side_effect=AssertionError("HTTP")))
-                self.assertFalse(again._work_once())
-
-    def test_confirmation_journal_failure_retries_saved_bytes_after_replay(self):
-        with tempfile.TemporaryDirectory() as directory:
-            worker = make_downloader(self, directory)
-            worker._on_message(image_request(), noop, noop)
-            worker._work_once()
-            item = worker._outbox.peek()
-            saved = worker._payloads.read(item.body_ref)
-            with patch.object(worker._log, "append", side_effect=OSError("fsync")), self.assertRaises(OSError):
-                worker._work_once()
-            self.assertEqual(worker._payloads.read(item.body_ref), saved)
-            restarted = make_downloader(self, directory)
-            drain_downloader(restarted)
-            self.assertEqual(worker.test_output.messages, restarted.test_output.messages)
-
-    def test_confirmed_payload_left_by_crash_is_reclaimed_without_resend(self):
-        with tempfile.TemporaryDirectory() as directory:
-            worker = make_downloader(self, directory)
-            worker._on_message(image_request(), noop, noop)
-            worker._work_once()
-            with patch.object(worker._payloads, "delete", side_effect=OSError("unlink")), self.assertRaises(OSError):
-                worker._work_once()
-            restarted = make_downloader(self, directory)
-            self.assertFalse(restarted._work_once())
-            self.assertFalse(list((Path(directory) / "payloads").glob("*/*.json")))
-
-    def test_missing_or_corrupt_pending_payload_stops_recovery(self):
-        for corrupt in (False, True):
-            with self.subTest(corrupt=corrupt), tempfile.TemporaryDirectory() as directory:
-                worker = make_downloader(self, directory)
-                worker._on_message(image_request(), noop, noop)
-                worker._work_once()
-                path = worker._payloads._path(worker._outbox.peek().body_ref)
-                if corrupt:
-                    path.write_bytes(b"changed")
-                else:
-                    path.unlink()
-                with self.assertRaises((ValueError, FileNotFoundError)):
-                    make_downloader(self, directory)
-
-    def test_output_failure_blocks_next_http_and_controls_retire_pending_output(self):
+    def test_accept_ack_precedes_http_and_slot_waits_for_final_cache_commit(self):
         fetch = Mock(return_value=b"image")
-        worker = make_downloader(self, fetch=fetch)
+        worker = self.make(fetch=fetch, max_pending_batches=1)
+        worker.test_input.deliver(worker, image_request())
+        self.assertEqual(worker.test_input.acks, 1)
+        fetch.assert_not_called()
+        self.assertFalse(worker.can_accept())
+        worker._work_once()
+        worker._work_once()
+        with patch.object(worker.test_cache, "published", side_effect=CacheUnavailable("cache offline")):
+            worker._work_once()
+        self.assertFalse(worker.can_accept())
+        self.assertTrue(self.job(worker).output_published)
+        reference = self.job(worker).raw
+        self.clock.advance(1)
+        worker._work_once()
+        self.assertTrue(worker.can_accept())
+        self.assertTrue(self.job(worker).settled)
+        self.assertFalse(worker._images.path(reference).exists())
+
+    def test_same_url_jobs_each_publish_a_result_with_one_http_fetch(self):
+        fetch = Mock(return_value=b"image")
+        worker = self.make(fetch=fetch)
+        worker._on_message(image_request(positions=(2, 3)), noop, noop)
+        drain_downloader(worker)
+        fetch.assert_called_once()
+        ends = [d["job_id"] for kind, d, _, _ in self.frames(worker) if kind == "END"]
+        self.assertEqual(ends, ["b0:b:i2", "b0:b:i3"])
+
+    def test_exactly_five_http_attempts_and_four_persisted_delays(self):
+        fetch = Mock(side_effect=RetryableDownloadError("503"))
+        worker = self.make(fetch=fetch)
+        worker._on_message(image_request(), noop, noop)
+        for attempt in range(1, 6):
+            self.assertTrue(worker._work_once())
+            self.assertEqual(fetch.call_count, attempt)
+            if attempt < 5:
+                wait = (15, 30, 45, 60)[attempt - 1]
+                self.assertEqual(self.job(worker).next_attempt_at, self.clock() + wait)
+                self.assertFalse(worker._work_once())
+                self.clock.advance(wait)
+        drain_downloader(worker)
+        self.assertEqual(fetch.call_count, 5)
+        [(kind, descriptor, _, _)] = self.frames(worker)
+        self.assertEqual((kind, descriptor["reason"]), ("SKIP", "wikimedia_attempts_exhausted"))
+
+    def test_backoff_allows_another_eligible_job(self):
+        fetch = Mock(side_effect=[RetryableDownloadError("503"), b"second"])
+        worker = self.make(fetch=fetch)
         worker._on_message(image_request(positions=(0, 1)), noop, noop)
         worker._work_once()
-        with patch.object(worker.test_output, "send", side_effect=ConnectionError("offline")):
-            for _ in range(3):
+        worker._work_once()
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(self.job(worker).attempts, 1)
+        self.assertIsNotNone(self.job(worker, "b0:b:i1").raw)
+
+    def test_cache_failures_never_consume_wikimedia_budget(self):
+        fetch = Mock(return_value=b"image")
+        worker = self.make(fetch=fetch)
+        worker._on_message(image_request(), noop, noop)
+        with patch.object(worker.test_cache, "get_image", side_effect=CacheUnavailable("offline")):
+            for _ in range(8):
                 worker._work_once()
+                self.clock.advance(1)
+        self.assertEqual(self.job(worker).attempts, 0)
+        fetch.assert_not_called()
+        drain_downloader(worker)
         fetch.assert_called_once()
-        self.assertEqual(len(worker._outbox.items()), 1)
-        worker._on_control_message(internal.encode_client_done("c1", 0), noop, noop)
-        self.assertFalse(worker._work_once())
-        self.assertIn("c1", worker._finished)
 
-    def test_client_done_during_http_read_or_publish_defers_cleanup(self):
-        for operation in ("download", "read", "publish"):
-            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as directory:
-                worker = make_downloader(self, directory)
-                worker._on_message(image_request(), noop, noop)
-                entered, release = threading.Event(), threading.Event()
-                errors = []
-                if operation != "download":
-                    worker._work_once()
-                target = {"download": (worker, "_download_image"), "read": (worker._payloads, "read"),
-                          "publish": (worker.test_output, "send")}[operation]
-                original = getattr(*target)
-
-                def block(*args, **kwargs):
-                    entered.set()
-                    release.wait(3)
-                    return original(*args, **kwargs)
-
-                def run():
-                    try:
-                        worker._work_once()
-                    except Exception as error:
-                        errors.append(error)
-
-                with patch.object(*target, side_effect=block):
-                    thread = threading.Thread(target=run)
-                    thread.start()
-                    self.assertTrue(entered.wait(1))
-                    try:
-                        worker._on_control_message(internal.encode_client_done("c1", 0), noop, noop)
-                        self.assertNotIn("c1", worker._finished)
-                        self.assertTrue(worker._cancelled.is_set())
-                    finally:
-                        release.set()
-                        thread.join(3)
-                self.assertFalse(errors)
+    def test_disk_watermark_before_http_preserves_budget_and_resumes(self):
+        fetch = Mock(return_value=b"image")
+        worker = self.make(fetch=fetch)
+        worker._on_message(image_request(), noop, noop)
+        with patch.object(worker._images, "check_space", side_effect=OSError(errno.ENOSPC, "reserve")):
+            for _ in range(6):
                 worker._work_once()
-                self.assertEqual(list(JsonlRecoveryLog(Path(directory) / "journal").recover()), [("c1", None)])
-                self.assertFalse(list((Path(directory) / "payloads").iterdir()))
+                self.clock.advance(1)
+        fetch.assert_not_called()
+        self.assertEqual(self.job(worker).attempts, 0)
+        self.assertIsNone(self.job(worker).selected)
+        drain_downloader(worker)
+        fetch.assert_called_once()
+        self.assertEqual(self.job(worker).attempts, 1)
+        self.assertTrue(self.job(worker).settled)
 
-    def test_stop_cancel_does_not_create_skip_and_unexpected_errors_are_fatal(self):
-        for error in (DownloadCancelled(), RuntimeError("bug")):
-            worker = make_downloader(self, fetch=Mock(side_effect=error))
+    def test_successful_fifth_attempt_survives_repeated_set_failures(self):
+        fetch = Mock(side_effect=[RetryableDownloadError("503")] * 4 + [b"image"])
+        worker = self.make(fetch=fetch)
+        worker._on_message(image_request(), noop, noop)
+        for delay in (15, 30, 45, 60):
+            worker._work_once()
+            self.clock.advance(delay)
+        worker._work_once()
+        with patch.object(worker.test_cache, "set_image", side_effect=CacheUnavailable("cache offline")):
+            for _ in range(7):
+                worker._work_once()
+                self.clock.advance(1)
+        self.assertEqual(self.job(worker).attempts, 5)
+        self.assertIsNotNone(self.job(worker).raw)
+        drain_downloader(worker)
+        self.assertEqual(fetch.call_count, 5)
+        self.assertEqual(self.job(worker).selected["outcome"], "success")
+
+    def test_interrupted_start_is_counted_once_and_backoff_survives_restarts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self.make(directory, fetch=Mock(side_effect=SystemExit("crash")))
             worker._on_message(image_request(), noop, noop)
-            with self.assertRaises(type(error)):
+            with self.assertRaises(SystemExit):
                 worker._work_once()
-            self.assertEqual(worker._clients["c1"].decisions, {})
-            self.assertIsNone(worker._outbox.peek())
+            recovered = self.make(directory, cache=worker.test_cache)
+            self.assertEqual(self.job(recovered).attempts, 1)
+            self.assertEqual(self.job(recovered).next_attempt_at, self.clock() + 15)
+            self.clock.advance(5)
+            again = self.make(directory, cache=worker.test_cache)
+            self.assertFalse(again._work_once())
+            self.assertEqual(self.job(again).next_attempt_at, self.clock() + 10)
+            self.clock.advance(10)
+            drain_downloader(again)
+            self.assertEqual(self.job(again).attempts, 2)
 
-    def test_append_failure_never_acknowledges_and_conflicting_jobs_are_rejected(self):
-        worker = make_downloader(self)
+    def test_cache_crash_after_set_ack_retries_retained_source_without_http(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fetch = Mock(return_value=b"retained")
+            worker = self.make(directory, fetch=fetch)
+            worker._on_message(image_request(), noop, noop)
+            worker._work_once()
+            with patch.object(worker.test_cache, "set_image", side_effect=CacheUnavailable("ACK then crash")):
+                worker._work_once()
+            recovered = self.make(directory, fetch=Mock(side_effect=AssertionError("HTTP")), cache=worker.test_cache)
+            drain_downloader(recovered)
+            self.assertTrue(self.job(recovered).settled)
+            self.assertEqual(self.job(recovered).attempts, 1)
+
+    def test_body_evidence_replays_only_end_after_publication_log_crash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self.make(directory)
+            self.prepare_result(worker)
+            original = worker._log.append
+
+            def crash(client_id, record):
+                if record["type"] == "OUTPUT_PUBLISHED":
+                    evidence = q2_stream.publication_evidence(self.job(worker).selected)
+                    worker.test_cache.jobs[client_id, record["job_id"]].update(
+                        publication_state="BODY_PUBLISHED", evidence=evidence)
+                    raise OSError("crash before journal")
+                original(client_id, record)
+
+            with patch.object(worker._log, "append", side_effect=crash), self.assertRaises(OSError):
+                worker._work_once()
+            recovered = self.make(directory, cache=worker.test_cache, fetch=Mock(side_effect=AssertionError("HTTP")))
+            drain_downloader(recovered)
+            self.assertEqual([kind for kind, _, _, _ in self.frames(recovered)], ["END"])
+
+    def test_missing_marker_replays_identical_immutable_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self.make(directory)
+            self.prepare_result(worker)
+            with patch.object(worker._log, "append", side_effect=OSError("crash")), self.assertRaises(OSError):
+                worker._work_once()
+            recovered = self.make(directory, cache=worker.test_cache, chunk_bytes=128,
+                                   fetch=Mock(side_effect=AssertionError("HTTP")))
+            drain_downloader(recovered)
+            self.assertEqual(worker.test_output.messages, recovered.test_output.messages)
+
+    def test_local_output_confirmation_repairs_cache_without_any_resend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self.make(directory)
+            self.prepare_result(worker)
+            with patch.object(worker.test_cache, "published", side_effect=CacheUnavailable("lost SET")):
+                worker._work_once()
+            recovered = self.make(directory, cache=worker.test_cache)
+            drain_downloader(recovered)
+            self.assertEqual(recovered.test_output.messages, [])
+            self.assertTrue(self.job(recovered).settled)
+
+    def test_conflicting_body_evidence_is_not_used(self):
+        worker = self.make()
+        self.prepare_result(worker)
+        evidence = q2_stream.publication_evidence(self.job(worker).selected)
+        evidence["fingerprint"] = "0" * 64
+        worker.test_cache.jobs["c1", "b0:b:i0"].update(publication_state="BODY_PUBLISHED", evidence=evidence)
+        with self.assertRaises(ValueError):
+            worker._work_once()
+        self.assertEqual(worker.test_output.messages, [])
+
+    def test_other_owner_does_not_create_a_second_attempt_budget(self):
+        fetch = Mock(return_value=b"image")
+        worker = self.make(fetch=fetch)
+        worker._on_message(image_request(), noop, noop)
+        description = {key: self.job(worker).description[key] for key in ("name", "article_url", "image_url")}
+        worker.test_cache.jobs["c1", "b0:b:i0"] = dict(owner_id=9, description=description,
+                                                        publication_state="UNCONFIRMED")
+        for _ in range(6):
+            worker._work_once()
+            self.clock.advance(1)
+        fetch.assert_not_called()
+        self.assertEqual(self.job(worker).attempts, 0)
+
+    def test_known_storage_failure_on_fifth_attempt_never_becomes_skip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fetch = Mock(side_effect=[RetryableDownloadError("503")] * 4 + [OSError("disk full")])
+            worker = self.make(directory, fetch=fetch)
+            worker._on_message(image_request(), noop, noop)
+            for delay in (15, 30, 45, 60):
+                worker._work_once()
+                self.clock.advance(delay)
+            with self.assertRaises(OSError):
+                worker._work_once()
+            self.assertIsNone(self.job(worker).selected)
+            with self.assertRaises(OSError):
+                self.make(directory, cache=worker.test_cache, fetch=Mock(side_effect=AssertionError("HTTP six")))
+            self.assertEqual(fetch.call_count, 5)
+            records = [record for _, record in JsonlRecoveryLog(Path(directory) / "journal").recover()]
+            self.assertEqual(records[-1]["type"], "INFRASTRUCTURE_FAILED")
+
+    def test_append_failure_does_not_ack_input_and_conflicting_job_is_rejected(self):
+        worker = self.make()
         ack = Mock()
         with patch.object(worker._log, "append", side_effect=OSError("disk")), self.assertRaises(OSError):
             worker._on_message(image_request(), ack, noop)
         ack.assert_not_called()
-        worker = make_downloader(self)
+        worker = self.make()
         worker._on_message(image_request(), noop, noop)
         with self.assertRaises(ValueError):
-            worker._on_message(image_request(part=1, url="different"), noop, noop)
+            worker._on_message(image_request(part=1, url="changed"), noop, noop)
 
-    def test_one_work_thread_owns_http_and_publication_and_waits_for_confirm(self):
-        entered, release, second_download = threading.Event(), threading.Event(), threading.Event()
-        owners, calls = [], []
-
-        def fetch(url, **kwargs):
-            owners.append(threading.get_ident())
-            calls.append(url)
-            if len(calls) == 2:
-                second_download.set()
-            return b"image"
-
-        worker = make_downloader(self, fetch=fetch)
-        original = worker.test_output.send
-
-        def publish(body):
-            owners.append(threading.get_ident())
-            entered.set()
-            release.wait(3)
-            original(body)
-
-        worker.test_output.send = publish
-        worker._on_message(image_request(positions=(0, 1)), noop, noop)
-        worker._work_thread.start()
-        try:
-            self.assertTrue(entered.wait(1))
-            self.assertEqual(len(worker._outbox.items()), 1)
-            self.assertFalse(second_download.is_set())
-            self.assertTrue(worker._clients["c1"].unsettled_requests)
-            release.set()
-            self.assertTrue(second_download.wait(1))
-        finally:
-            release.set()
-            worker.stop()
-            worker._work_thread.join(3)
-        self.assertFalse(worker._work_thread.is_alive())
-        self.assertEqual(len(set(owners)), 1)
-        self.assertNotEqual(owners[0], threading.get_ident())
-
-    def test_oversized_result_is_durable_skip(self):
-        worker = make_downloader(self, max_result_bytes=300, fetch=lambda *a, **kw: b"x" * 300)
+    def test_metadata_retained_and_old_client_done_cannot_remove_it(self):
+        worker = self.make()
         worker._on_message(image_request(), noop, noop)
         drain_downloader(worker)
-        [value] = worker.test_output.decoded()
-        self.assertEqual((value["outcome"], value["rows"]), ("skip", []))
+        worker._on_control_message(internal.encode_client_done("c1", 0), noop, noop)
+        self.assertIn("c1", worker._clients)
+        self.assertTrue(self.job(worker).settled)
+        self.assertNotIn("c1", worker._finished)
+
+    def test_cancellation_is_not_skip(self):
+        worker = self.make(fetch=Mock(side_effect=DownloadCancelled()))
+        worker._on_message(image_request(), noop, noop)
+        with self.assertRaises(DownloadCancelled):
+            worker._work_once()
+        self.assertIsNone(self.job(worker).selected)

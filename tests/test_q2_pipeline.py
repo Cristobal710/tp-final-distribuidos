@@ -1,8 +1,9 @@
 import random
+import socket
 import unittest
-from unittest.mock import Mock, patch
 
 from classifier import classify
+from common import safe_socket
 from common.protocol import external, internal
 from common.protocol.articles import Article
 from download import DownloadError
@@ -55,31 +56,50 @@ class Q2PipelineTest(unittest.TestCase):
                 raise DownloadError("http_404")
             return url.encode() + bytes(range(256))
 
-        workers = [make_downloader(self, fetch=fetch) for _ in range(downloaders)]
+        workers = [make_downloader(self, fetch=fetch, requester_id=index) for index in range(downloaders)]
+        for worker in workers[1:]:
+            worker.test_cache.jobs = workers[0].test_cache.jobs
+            worker.test_cache.images = workers[0].test_cache.images
+            worker.test_cache.blobs = workers[0].test_cache.blobs
         requests = [body for worker in filters for body in worker.test_images.messages]
         rng.shuffle(requests)
         for body in requests:
             worker = rng.choice(workers)
             worker._on_message(body, noop, noop)
             drain_downloader(worker)
+        for worker in workers:
+            drain_downloader(worker)
         outputs = [body for worker in filters for body in worker.test_results.messages]
         outputs += [body for worker in workers for body in worker.test_output.messages]
         outputs += outputs[:]
         rng.shuffle(outputs)
         gateway = Results(lambda: None, {1: 2, 2: 2, 3: 1, 4: 1, 5: 1})
-        session = gateway.register("c1", Mock())
-        with patch.object(external, "send_message") as send:
-            gateway.finish_input("c1", len(batches))
-            for body in outputs:
-                gateway._on_message(body, noop, noop)
+        gateway_socket, client = socket.socketpair()
+        self.addCleanup(gateway_socket.close)
+        self.addCleanup(client.close)
+        self.addCleanup(gateway.close)
+        client.settimeout(5)
+        session = gateway.register("c1", gateway_socket)
+        gateway.finish_input("c1", len(batches))
+        for body in outputs:
+            gateway._on_message(body, noop, noop)
+        gateway.wait_idle()
         self.assertFalse(session.failed)
         self.assertEqual(session.finished_queries, {2})
-        rows = [row for call in send.call_args_list if call.args[1] == external.MsgType.RESULTS
-                for row in external.deserialize(call.args[2])["rows"]]
+        rows = []
+        while True:
+            kind, value = external.receive_message(client)
+            if kind == external.MsgType.QUERY_DONE:
+                self.assertEqual(value, {'query': 2})
+                break
+            self.assertEqual(kind, external.MsgType.Q2_IMAGE)
+            rows.append((value['name'], value['article_url'], safe_socket.recv_all(client, value['size'])))
         expected = [(a.name, a.url, a.image["content_url"].encode() + bytes(range(256)))
                     for a in articles if a.name in ("Ada", "Emilie")]
-        self.assertCountEqual([(name, url, bytes(data)) for name, url, data in rows], expected)
-        self.assertEqual(sum(call.args[1] == external.MsgType.QUERY_DONE for call in send.call_args_list), 1)
+        self.assertCountEqual(rows, expected)
+        client.settimeout(.01)
+        with self.assertRaises(socket.timeout):
+            client.recv(1)
 
     def test_reordered_cross_replica_duplicates_and_empty_or_all_skip_inputs(self):
         for filters, downloaders in ((1, 1), (2, 3), (3, 2)):

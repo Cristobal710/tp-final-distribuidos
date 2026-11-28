@@ -1,244 +1,59 @@
-import base64
-import multiprocessing
+import hashlib
 import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
-from urllib.error import URLError
 
-from common.protocol import internal
-from common.request_throttle import RequestThrottle
-from download import DownloadCancelled, DownloadError, download_image
-from image_cache import ImageCache
-from image_downloader import ImageDownloader
-from tests.q2_fakes import ConsumerQueue, GroupControl, OutputQueue
+from common.storage import ImageStore
+from download import DownloadCancelled, DownloadError, RetryableDownloadError, download_image, CHUNK_BYTES
 
-PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII=")
+PNG = b"\x89PNG\r\n\x1a\n" + b"image-content" * 100
 
 
-class RequestThrottleTest(unittest.TestCase):
-
-    def test_spaces_request_starts_and_does_not_add_delay_after_slow_requests(self):
-        throttle = RequestThrottle(2.5)
-        stop = Mock()
-        stop.is_set.return_value = False
-        stop.wait.return_value = False
-        with patch("common.request_throttle.time.monotonic", side_effect=[10, 10, 11, 12.5, 20, 20]):
-            for _ in range(3):
-                self.assertTrue(throttle.wait(stop))
-        stop.wait.assert_called_once_with(1.5)
-
-    def test_throttle_wait_can_be_cancelled(self):
-        throttle = RequestThrottle(60)
-        stop = Mock()
-        stop.is_set.return_value = False
-        with patch("common.request_throttle.time.monotonic", return_value=10):
-            self.assertTrue(throttle.wait(stop))
-            stop.wait.return_value = True
-            self.assertFalse(throttle.wait(stop))
-        stop.wait.assert_called_once_with(60)
-
-    def test_zero_disables_pacing_and_invalid_intervals_are_rejected(self):
-        stop = Mock()
-        stop.is_set.return_value = False
-        throttle = RequestThrottle(0)
-        for _ in range(2):
-            self.assertTrue(throttle.wait(stop))
-        stop.wait.assert_not_called()
-        for interval in (-1, float("inf"), float("nan")):
-            with self.subTest(interval=interval), self.assertRaises(ValueError):
-                RequestThrottle(interval)
-
-
-class ImageCacheTest(unittest.TestCase):
-
-    def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
-
-    def test_replicas_and_restarts_reuse_original_bytes(self):
-        cache = ImageCache(self.directory.name)
-        cache.put("https://images/a", PNG)
-        other = ImageCache(self.directory.name)
-        self.assertEqual(other.get("https://images/a"), PNG)
-        self.assertIsNone(other.get("https://images/b"))
-        files = list(Path(self.directory.name).iterdir())
-        self.assertEqual(sorted(file.suffix for file in files), [".img", ".lock"])
-        image = next(file for file in files if file.suffix == ".img")
-        self.assertEqual(image.read_bytes(), PNG)
-
-    def test_urls_with_path_components_are_stored_in_the_cache_directory(self):
-        cache = ImageCache(self.directory.name)
-        url = "https://images/../../outside?name=é/猫#image"
-        cache.put(url, PNG)
-        self.assertEqual(ImageCache(self.directory.name).get(url), PNG)
-        self.assertEqual(len(list(Path(self.directory.name).glob("*.img"))), 1)
-
-    def test_reads_writes_and_restarts_preserve_all_images(self):
-        cache = ImageCache(self.directory.name)
-        images = {"a": b"aaa", "b": b"bbb", "large": b"x" * 1048576}
-        for url, data in images.items():
-            cache.put(url, data)
-            self.assertEqual(cache.get("a"), b"aaa")
-        restarted = ImageCache(self.directory.name)
-        for url, data in images.items():
-            self.assertEqual(restarted.get(url), data)
-
-    def test_restart_and_write_preserve_cache_larger_than_previous_capacity(self):
-        cache = ImageCache(self.directory.name)
-        cache.put("large", PNG)
-        large = next(Path(self.directory.name).glob("*.img"))
-        size = 256 * 1024 * 1024 + 1
-        with large.open("r+b") as image:
-            image.truncate(size)
-        restarted = ImageCache(self.directory.name)
-        restarted.put("small", PNG)
-        self.assertEqual(large.stat().st_size, size)
-        self.assertEqual(restarted.get("small"), PNG)
-
-    def test_file_access_failures_are_treated_as_cache_misses(self):
-        cache = ImageCache(self.directory.name)
-        with patch("image_cache.Path.open", side_effect=OSError("disk unavailable")), \
-                self.assertLogs(level="WARNING"):
-            self.assertIsNone(cache.get("a"))
-            cache.put("a", PNG)
-
-    def test_unavailable_directory_does_not_prevent_initialization(self):
-        with patch("image_cache.Path.mkdir", side_effect=OSError("disk unavailable")), \
-                self.assertLogs(level="WARNING"):
-            cache = ImageCache(self.directory.name)
-            self.assertIsNone(cache.get("a"))
-            cache.put("a", PNG)
-        cache.put("a", PNG)
-        self.assertEqual(cache.get("a"), PNG)
-
-    def test_replacing_an_image_preserves_other_images_and_ignores_empty_data(self):
-        cache = ImageCache(self.directory.name)
-        cache.put("a", b"aaa")
-        cache.put("b", b"bbb")
-        cache.put("a", b"new")
-        self.assertEqual(cache.get("b"), b"bbb")
-        self.assertEqual(cache.get("a"), b"new")
-        cache.put("a", b"more")
-        self.assertEqual(cache.get("b"), b"bbb")
-        self.assertEqual(cache.get("a"), b"more")
-        cache.put("a", b"")
-        self.assertEqual(cache.get("a"), b"more")
-        cache.put("a", b"larger replacement")
-        self.assertEqual(cache.get("a"), b"larger replacement")
-        self.assertEqual(cache.get("b"), b"bbb")
-
-    def test_failed_replacement_preserves_previous_bytes_and_removes_temporary_file(self):
-        cache = ImageCache(self.directory.name)
-        cache.put("a", b"old")
-        with patch("image_cache.os.replace", side_effect=OSError("disk unavailable")), \
-                self.assertLogs(level="WARNING"):
-            cache.put("a", b"new")
-        self.assertEqual(cache.get("a"), b"old")
-        self.assertEqual(list(Path(self.directory.name).glob("*.tmp")), [])
-
-    def test_simultaneous_replica_writes_preserve_all_images(self):
-        caches = [ImageCache(self.directory.name) for _ in range(2)]
-        start = threading.Barrier(2)
-
-        def populate(replica):
-            start.wait(timeout=2)
-            for index in range(20):
-                caches[replica].put(f"{replica}/{index}", b"x" * 40)
-
-        with self.assertNoLogs(level="WARNING"), ThreadPoolExecutor(max_workers=2) as executor:
-            list(executor.map(populate, range(2)))
-        remaining = [caches[0].get(f"{replica}/{index}")
-                     for replica in range(2) for index in range(20)]
-        self.assertEqual(remaining, [b"x" * 40] * 40)
-
-    def test_separate_processes_preserve_all_images_and_publish_complete_files(self):
-        context = multiprocessing.get_context("fork")
-        start = context.Barrier(2)
-
-        def populate(replica):
-            cache = ImageCache(self.directory.name)
-            start.wait(timeout=2)
-            for index in range(20):
-                cache.put(f"{replica}/{index}", bytes([replica]) * 40)
-
-        processes = [context.Process(target=populate, args=(replica,)) for replica in range(2)]
-        for process in processes:
-            process.start()
-            self.addCleanup(process.join, 1)
-            self.addCleanup(lambda process=process: process.kill() if process.is_alive() else None)
-        for process in processes:
-            process.join(timeout=5)
-            self.assertEqual(process.exitcode, 0)
-        cache = ImageCache(self.directory.name)
-        remaining = [cache.get(f"{replica}/{index}") for replica in range(2) for index in range(20)]
-        self.assertEqual(remaining, [b"\0" * 40] * 20 + [b"\1" * 40] * 20)
-        self.assertEqual(list(Path(self.directory.name).glob("*.tmp")), [])
-
-
-class DownloadHTTPTest(unittest.TestCase):
-
-    def setUp(self):
-        with self.call_lock:
-            self.calls.clear()
-
+class HTTPAttemptTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.calls = {}
-        cls.call_lock = threading.Lock()
 
         class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
             def do_GET(self):
-                with cls.call_lock:
-                    count = cls.calls[self.path] = cls.calls.get(self.path, 0) + 1
-                if self.path == "/redirect":
-                    self.send_response(302)
-                    self.send_header("Location", "/image")
+                cls.calls[self.path] = cls.calls.get(self.path, 0) + 1
+                if self.path in ("/429", "/503", "/404"):
+                    self.send_response(int(self.path[1:]))
+                    self.send_header("Retry-After", "600")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                status = 200
-                if self.path in ("/retry", "/rate") and count < 6:
-                    status = 503 if self.path == "/retry" else 429
-                if self.path == "/retry-then-notfound":
-                    status = 503 if count < 5 else 404
-                if self.path in ("/retry-after", "/reference-retry-after") and count == 1:
-                    status = 429
-                if self.path == "/notfound":
-                    status = 404
-                if self.path == "/slow":
-                    time.sleep(0.2)
-                body = b"" if self.path == "/empty" else PNG
-                if self.path in ("/large", "/large-no-length"):
-                    body += b"\0" * 1048576
-                self.send_response(status)
-                if status == 429 and self.path.endswith("retry-after"):
-                    self.send_header("Retry-After", "600")
+                self.send_response(200)
                 self.send_header("Content-Type", "text/html" if self.path == "/html" else "image/png")
-                if self.path not in ("/no-length", "/large-no-length"):
-                    self.send_header("Content-Length", str(len(body) + (10 if self.path == "/truncated" else 0)))
+                data = b"" if self.path == "/empty" else PNG
+                if self.path != "/no-length":
+                    self.send_header("Content-Length", str(len(data) + (10 if self.path == "/truncated" else 0)))
                 self.end_headers()
                 try:
+                    if self.path == "/slow":
+                        time.sleep(0.2)
                     if self.path == "/trickle":
-                        for byte in body:
-                            self.wfile.write(bytes([byte]))
+                        for offset in range(0, len(data), 200):
+                            self.wfile.write(data[offset:offset + 200])
                             self.wfile.flush()
                             time.sleep(0.02)
                     else:
-                        self.wfile.write(body)
+                        self.wfile.write(data)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+
+            def log_message(self, *args):
+                pass
 
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
-        cls.base_url = f"http://127.0.0.1:{cls.server.server_port}"
+        cls.base = f"http://127.0.0.1:{cls.server.server_port}"
 
     @classmethod
     def tearDownClass(cls):
@@ -246,210 +61,89 @@ class DownloadHTTPTest(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join()
 
-    def fetch(self, path, **kwargs):
-        options = dict(timeout=1, retry_delay=0)
-        options.update(kwargs)
-        return download_image(self.base_url + path, **options)
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.store = ImageStore(self.temporary.name)
 
-    def test_http_and_cache_reads_are_bounded(self):
-        for path in ("/large", "/large-no-length"):
-            with self.subTest(path=path), self.assertRaises(DownloadError):
-                self.fetch(path, max_bytes=100)
-        with tempfile.TemporaryDirectory() as directory:
-            cache = ImageCache(directory)
-            cache.put(self.base_url + "/image", b"x" * 101)
-            with patch("download.urlopen") as network, self.assertRaises(DownloadError):
-                self.fetch("/image", cache=cache, max_bytes=100)
-            network.assert_not_called()
+    def fetch(self, path, **options):
+        return download_image(self.base + path, store=self.store, connect_timeout=1, **options)
 
-    def test_retry_rechecks_complete_cache_before_starting_http(self):
-        cache = Mock()
-        cache.get.side_effect = [None, PNG]
-        with patch("download.urlopen", side_effect=URLError("offline")) as network:
-            self.assertEqual(self.fetch("/image", cache=cache), PNG)
-        network.assert_called_once()
-        self.assertEqual(cache.get.call_count, 2)
-
-    def test_download_preserves_original_bytes(self):
-        self.assertEqual(self.fetch("/image"), PNG)
-
-    def test_follows_redirects(self):
-        self.assertEqual(self.fetch("/redirect"), PNG)
-
-    def test_reads_without_content_length(self):
-        self.assertEqual(self.fetch("/no-length"), PNG)
-
-    def test_retries_server_errors_and_rate_limits(self):
-        for path in ("/retry", "/rate"):
+    def test_streams_declared_and_unknown_length_to_durable_reference(self):
+        for path in ("/image", "/no-length"):
             with self.subTest(path=path):
-                self.assertEqual(self.fetch(path), PNG)
-                self.assertEqual(self.calls[path], 6)
+                reference = self.fetch(path)
+                self.assertEqual(reference["size"], len(PNG))
+                self.assertEqual(reference["sha256"], hashlib.sha256(PNG).hexdigest())
+                self.assertEqual(self.store.path(reference).read_bytes(), PNG)
+                self.assertFalse(list((Path(self.temporary.name) / "tmp").iterdir()))
 
-    def test_long_failure_sequence_keeps_retrying_with_bounded_backoff(self):
-        stop = Mock()
-        stop.is_set.return_value = False
-        stop.wait.return_value = False
-        response = Mock()
-        response.__enter__ = Mock(return_value=response)
-        response.__exit__ = Mock(return_value=False)
-        failures = 1100
-        with patch("download.urlopen", side_effect=[URLError("unavailable")] * failures + [response]) as open_url, \
-                patch("download._read_image", return_value=PNG), self.assertLogs(level="WARNING"):
-            self.assertEqual(self.fetch("/image", retry_delay=1, stop_event=stop), PNG)
-        self.assertEqual(open_url.call_count, failures + 1)
-        self.assertEqual([call.args[0] for call in stop.wait.call_args_list],
-                         [1, 2, 4, 8, 16, 32] + [60] * (failures - 6))
+    def test_retryable_response_performs_exactly_one_http_attempt(self):
+        for path in ("/429", "/503", "/truncated"):
+            before = self.calls.get(path, 0)
+            with self.subTest(path=path), self.assertRaises(RetryableDownloadError):
+                self.fetch(path)
+            self.assertEqual(self.calls[path] - before, 1)
 
-    def test_throttle_is_reused_across_images_and_includes_retries(self):
-        throttle = Mock()
-        throttle.wait.return_value = True
-        response = Mock()
-        response.__enter__ = Mock(return_value=response)
-        response.__exit__ = Mock(return_value=False)
-        from urllib.error import HTTPError
-        rate_limited = HTTPError(self.base_url + "/image", 429, "rate limited", {}, None)
-        with patch("download.urlopen", side_effect=[rate_limited, response, response]), \
-                patch("download._read_image", return_value=PNG):
-            self.assertEqual(self.fetch("/image", throttle=throttle), PNG)
-            self.assertEqual(self.fetch("/image", throttle=throttle), PNG)
-        self.assertEqual(throttle.wait.call_count, 3)
+    def test_permanent_errors_and_invalid_urls_do_not_retry(self):
+        for path in ("/404", "/html", "/empty"):
+            with self.subTest(path=path), self.assertRaises(DownloadError) as error:
+                self.fetch(path)
+            self.assertFalse(error.exception.retryable)
+        for value in (None, "", "file:///etc/passwd", "https://", "http://localhost:invalid/image"):
+            with self.subTest(value=value), patch("download.urlopen") as opened, self.assertRaises(DownloadError):
+                download_image(value, store=self.store)
+            opened.assert_not_called()
 
-    def test_cache_hits_avoid_http_and_throttle_and_failures_are_not_cached(self):
-        with tempfile.TemporaryDirectory() as directory:
-            cache = ImageCache(directory)
-            throttle = Mock()
-            throttle.wait.return_value = True
-            before = self.calls.get("/cached", 0)
-            self.assertEqual(self.fetch("/cached", cache=cache, throttle=throttle), PNG)
-            other = ImageCache(directory)
-            self.assertEqual(self.fetch("/cached", cache=other, throttle=throttle), PNG)
-            self.assertEqual(self.calls["/cached"] - before, 1)
-            throttle.wait.assert_called_once()
-            before = self.calls.get("/empty", 0)
-            for _ in range(2):
-                with self.assertRaises(DownloadError):
-                    self.fetch("/empty", cache=cache)
-            self.assertEqual(self.calls["/empty"] - before, 2)
+    def test_progressing_body_has_no_whole_file_deadline(self):
+        started = time.monotonic()
+        reference = download_image(self.base + "/trickle", store=self.store,
+                                   connect_timeout=0.05, read_idle_timeout=0.15)
+        self.assertEqual(reference["size"], len(PNG))
+        self.assertGreater(time.monotonic() - started, 0.05)
 
-    def test_unavailable_cache_does_not_prevent_http_download(self):
-        with tempfile.TemporaryDirectory() as directory:
-            before = self.calls.get("/image", 0)
-            with patch("image_cache.Path.mkdir", side_effect=OSError("disk unavailable")), \
-                    self.assertLogs(level="WARNING"):
-                cache = ImageCache(directory)
-                self.assertEqual(self.fetch("/image", cache=cache), PNG)
-            self.assertEqual(self.calls["/image"] - before, 1)
+    def test_idle_read_timeout_is_retryable(self):
+        with self.assertRaises(RetryableDownloadError):
+            self.fetch("/slow", read_idle_timeout=0.03)
+        self.assertFalse(list((Path(self.temporary.name) / "tmp").iterdir()))
 
-    def test_cancellation_during_throttle_never_starts_http(self):
+    def test_cancelled_throttle_never_opens_http(self):
         throttle = Mock()
         throttle.wait.return_value = False
-        with patch("download.urlopen") as open_url, self.assertRaises(DownloadCancelled):
+        with patch("download.urlopen") as opened, self.assertRaises(DownloadCancelled):
             self.fetch("/image", throttle=throttle)
-        open_url.assert_not_called()
+        opened.assert_not_called()
 
-    def test_server_retry_after_overrides_shorter_backoff(self):
-        stop = Mock()
-        stop.is_set.return_value = False
-        stop.wait.return_value = False
-        self.assertEqual(self.fetch("/retry-after", stop_event=stop), PNG)
-        stop.wait.assert_called_once_with(600)
+    def test_local_storage_failure_is_not_an_origin_failure(self):
+        with patch.object(self.store, "write_chunks", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            self.fetch("/image")
 
-    def test_reference_also_honors_server_retry_after(self):
-        from tests.full_suite.images import snapshot_image
-        stop = Mock()
-        stop.is_set.return_value = False
-        stop.wait.return_value = False
-        with patch("tests.full_suite.images.THROTTLE") as throttle:
-            result = snapshot_image(self.base_url + "/reference-retry-after", stop_event=stop)
-        self.assertTrue(result["success"])
-        stop.wait.assert_called_once_with(600)
-        self.assertEqual(throttle.wait.call_count, 2)
+    def test_large_response_reads_only_bounded_chunks(self):
+        headers = Message()
+        headers["Content-Type"] = "image/png"
+        pieces = 1025
+        headers["Content-Length"] = str(pieces * CHUNK_BYTES)
+        response = Mock()
+        response.headers, response.fp = headers, None
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        count = 0
 
-    def test_permanent_failures_do_not_retry(self):
-        for path in ("/notfound", "/html", "/empty"):
-            with self.subTest(path=path):
-                with self.assertRaises(DownloadError):
-                    self.fetch(path)
-                self.assertEqual(self.calls[path], 1)
+        def read(size):
+            nonlocal count
+            self.assertEqual(size, CHUNK_BYTES)
+            count += 1
+            return b"x" * CHUNK_BYTES if count <= pieces else b""
 
-    def test_permanent_http_error_ends_a_sequence_of_transient_failures(self):
-        with self.assertRaisesRegex(DownloadError, "HTTP 404"):
-            self.fetch("/retry-then-notfound")
-        self.assertEqual(self.calls["/retry-then-notfound"], 5)
+        response.read1.side_effect = read
+        with patch("download.urlopen", return_value=response):
+            reference = self.fetch("/large")
+        self.assertGreater(reference["size"], 64 * 1024 * 1024)
+        self.assertEqual(reference["size"], pieces * CHUNK_BYTES)
 
-    def test_download_and_cache_accept_images_larger_than_one_mebibyte(self):
-        with tempfile.TemporaryDirectory() as directory:
-            cache = ImageCache(directory)
-            for path in ("/large", "/large-no-length"):
-                with self.subTest(path=path):
-                    url = self.base_url + path
-                    image = download_image(url, timeout=2, cache=cache)
-                    self.assertEqual(image, PNG + b"\0" * 1048576)
-                    with patch("download.urlopen", side_effect=AssertionError("Unexpected HTTP request")):
-                        self.assertEqual(download_image(url, timeout=2, cache=cache), image)
-            from tests.full_suite.images import snapshot_image
-            with patch("tests.full_suite.images.THROTTLE"):
-                reference = snapshot_image(self.base_url + "/large")
-            self.assertTrue(reference["success"])
-            self.assertEqual(reference["bytes"], len(PNG) + 1048576)
-
-    def test_large_downloads_remain_cached_after_restart(self):
-        with tempfile.TemporaryDirectory() as directory:
-            cache = ImageCache(directory)
-            for path in ("/large", "/large-no-length"):
-                with self.subTest(path=path):
-                    self.assertEqual(self.fetch(path, cache=cache), PNG + b"\0" * 1048576)
-            restarted = ImageCache(directory)
-            with patch("download.urlopen", side_effect=AssertionError("Unexpected HTTP request")):
-                for path in ("/large", "/large-no-length"):
-                    with self.subTest(path=path):
-                        self.assertEqual(self.fetch(path, cache=restarted), PNG + b"\0" * 1048576)
-
-    def test_truncated_body_keeps_retrying_until_cancelled(self):
-        stop = Mock()
-        stop.is_set.return_value = False
-        stop.wait.side_effect = [False] * 4 + [True]
-        before = self.calls.get("/truncated", 0)
-        with self.assertRaises(DownloadCancelled):
-            self.fetch("/truncated", stop_event=stop)
-        self.assertEqual(self.calls["/truncated"] - before, 5)
-
-    def test_socket_timeout_is_bounded_and_retried(self):
-        stop = Mock()
-        stop.is_set.return_value = False
-        stop.wait.side_effect = [False, True]
-        started = time.monotonic()
-        with self.assertRaises(DownloadCancelled):
-            self.fetch("/slow", timeout=0.02, stop_event=stop)
-        self.assertEqual(self.calls["/slow"], 2)
-        self.assertLess(time.monotonic() - started, 1)
-
-    def test_slow_trickle_cannot_extend_download_indefinitely(self):
-        stop = Mock()
-        stop.is_set.return_value = False
-        stop.wait.return_value = True
-        started = time.monotonic()
-        with self.assertRaises(DownloadCancelled):
-            self.fetch("/trickle", timeout=0.08, stop_event=stop)
-        self.assertLess(time.monotonic() - started, 0.5)
-
-    def test_invalid_urls_are_rejected(self):
-        for url in (None, "", "file:///etc/passwd", "https://", "http://localhost:invalid/image"):
-            with self.subTest(url=url), self.assertRaises(DownloadError):
-                download_image(url, timeout=1)
-
-    def test_pre_cancelled_download_never_starts(self):
-        cancelled = threading.Event()
-        cancelled.set()
-        with self.assertRaises(DownloadCancelled):
-            self.fetch("/image", stop_event=cancelled)
-
-    def test_retry_wait_is_interruptible(self):
-        cancelled = threading.Event()
-        timer = threading.Timer(0.05, cancelled.set)
-        timer.start()
-        self.addCleanup(timer.cancel)
-        started = time.monotonic()
-        with self.assertRaises(DownloadCancelled):
-            self.fetch("/truncated", retry_delay=10, stop_event=cancelled)
-        self.assertLess(time.monotonic() - started, 1)
+    def test_precancelled_attempt_does_not_open_http(self):
+        stopped = threading.Event()
+        stopped.set()
+        with patch("download.urlopen") as opened, self.assertRaises(DownloadCancelled):
+            self.fetch("/image", stop_event=stopped)
+        opened.assert_not_called()

@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 import pyarrow.parquet as pq
 
 from tests.full_suite.images import snapshot_image
+from tests.q2_images import file_identity
 from tests.full_suite.files import compare_files, sort_file
 
 BOUNDARY = datetime(2021, 1, 1)
@@ -254,8 +255,7 @@ def validate(dataset, expected, actual, output):
                     row = json.loads(line)
                     if query == 2:
                         name, url, digest, size = row
-                        data = (actual / "images" / f"{digest}.bin").read_bytes()
-                        if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+                        if file_identity(actual / "images" / f"{digest}.png") != (digest, size):
                             raise AssertionError(f"Corrupt received image: {url}")
                     if query == 4:
                         if count >= len(ordered) or row != ordered[count]:

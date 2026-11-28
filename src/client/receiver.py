@@ -1,9 +1,10 @@
-import hashlib
+import os
+import uuid
 import json
 import threading
 from pathlib import Path
 
-from common.protocol import external
+from common.protocol import external, image_stream, q2_stream
 
 # Se encarga de escribir los resultados de las querys en los archivos de resultados
 # para comparar contra el expected
@@ -46,7 +47,17 @@ class ResultReceiver(threading.Thread):
                     raise external.ProtocolError(f"Datos o fin duplicado despues de terminar Q{query}")
                 if kind == external.MsgType.QUERY_DONE:
                     self.finished_queries.add(query)
+                elif kind == external.MsgType.Q2_IMAGE:
+                    if query != 2:
+                        raise external.ProtocolError("Imagen fuera de Q2")
+                    row = self._receive_image(value)
+                    files[query].write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    files[query].flush()
+                    self.rows[query] += 1
+                    self.messages[query] += 1
                 elif kind == external.MsgType.RESULTS:
+                    if query == 2:
+                        raise external.ProtocolError("Q2 requiere metadata seguida de bytes crudos")
                     rows = value.get("rows")
                     if not isinstance(rows, list):
                         raise external.ProtocolError("Resultado sin filas")
@@ -54,8 +65,6 @@ class ResultReceiver(threading.Thread):
                         expected_length = 3 if query == 2 else 1 if query == 3 else 2
                         if not isinstance(row, list) or len(row) != expected_length:
                             raise external.ProtocolError("Fila de resultado invalida")
-                        if query == 2:
-                            row = self._save_image(row)
                         files[query].write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
                     files[query].flush()
                     self.rows[query] += len(rows)
@@ -69,18 +78,25 @@ class ResultReceiver(threading.Thread):
             for file in files.values():
                 file.close()
 
-    def _save_image(self, row):
-        name, url, values = row
-        if not isinstance(values, list) or any(type(value) is not int or not 0 <= value <= 255 for value in values):
-            raise external.ProtocolError("La imagen tiene que ser un array de bytes")
-        data = bytes(values)
-        digest = hashlib.sha256(data).hexdigest()
+    def _receive_image(self, value):
+        q2_stream.validate_descriptor(value)
+        if value["outcome"] != "success":
+            raise external.ProtocolError("Q2_IMAGE necesita una imagen completa")
         images = self._output_dir / "images"
         images.mkdir(exist_ok=True)
-        path = images / f"{digest}.bin"
-        if not path.exists():
-            path.write_bytes(data)
-        return [name, url, digest, len(data)]
+        temporary = images / (uuid.uuid4().hex + ".part")
+        destination = images / (value["sha256"] + ".png")
+        try:
+            image_stream.receive_file(self._socket, temporary, value["size"], value["sha256"])
+            os.replace(temporary, destination)
+            directory = os.open(images, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return [value["name"], value["article_url"], value["sha256"], value["size"]]
 
     def wait(self, timeout):
         self.join(timeout)

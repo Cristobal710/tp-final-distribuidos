@@ -7,11 +7,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from common.protocol import external, internal
+from common.protocol import external, internal, q2_stream
 from receiver import ResultReceiver
 from results import Results
 from server import Server
 from tests.q2_fakes import source_control
+from tests.test_q2_gateway import frames
 
 
 class ResultsDeliveryTest(unittest.TestCase):
@@ -24,12 +25,14 @@ class ResultsDeliveryTest(unittest.TestCase):
         self.failed = Mock()
         self.receiver = ResultReceiver(self.client, self.directory.name, self.failed)
         self.results = Results(lambda: None, {1: 2, 2: 2, 3: 1, 4: 1, 5: 2})
+        self.addCleanup(self.results.close)
         self.session = self.results.register("client", self.gateway)
 
     def deliver(self, message):
         ack = Mock()
         self.results._on_message(message, ack, Mock(side_effect=AssertionError("Unexpected nack")))
         ack.assert_called_once_with()
+        self.results.wait_idle()
 
     def eof(self, query, origin, processed=0, total=0, sent=0):
         extra = {}
@@ -60,7 +63,12 @@ class ResultsDeliveryTest(unittest.TestCase):
             self.deliver(internal.encode_late_eof("client", 0, "classifier_1", 1, 1, 1,
                 msg_id="classifier_1:late:b1:q1", processed_ids=["b1"], sent_ids=["b1:q1"]))
             image = bytes([0, 1, 127, 128, 255])
-            self.deliver(internal.encode_q2_outcome("client", 0, "b0:b:i0", "success", [["Biographie", "bio", list(image)]]))
+            descriptor = q2_stream.make_descriptor("client", 0, "b0:b:i0", 0, "Biographie", "bio",
+                size=len(image), sha256=hashlib.sha256(image).hexdigest(), chunk_bytes=2)
+            self.deliver(q2_stream.encode_frame("BEGIN", descriptor))
+            for index, offset in enumerate(range(0, len(image), 2)):
+                self.deliver(q2_stream.encode_frame("CHUNK", descriptor, image[offset:offset + 2], index))
+            self.deliver(q2_stream.encode_frame("END", descriptor))
             self.eof(2, "classifier_0", 2, 2, 1)
             self.eof(2, "classifier_1", 0, 2, 0)
             self.deliver(internal.encode_results("client", 0, 3, [["shared"]]))
@@ -80,7 +88,7 @@ class ResultsDeliveryTest(unittest.TestCase):
         self.assertEqual(self.receiver.rows, {1: 2, 2: 1, 3: 1, 4: 1, 5: 1})
         root = Path(self.directory.name)
         digest = hashlib.sha256(image).hexdigest()
-        self.assertEqual((root / "images" / f"{digest}.bin").read_bytes(), image)
+        self.assertEqual((root / "images" / f"{digest}.png").read_bytes(), image)
         self.assertEqual(json.loads((root / "q2.jsonl").read_text()), ["Biographie", "bio", digest, 5])
 
     def test_empty_queries_wait_for_input_completion(self):
@@ -125,7 +133,9 @@ class ResultsDeliveryTest(unittest.TestCase):
             self.deliver(internal.encode_results("client", 0, 3, [["shared"]], "x"))
             self.deliver(internal.encode_results("client", 0, 4, [["shared", 2]], "x"))
             for i in range(2):
-                self.deliver(internal.encode_q2_outcome("client", 0, f"b{i}:b:i0", "success", [["a", "url", [1]]]))
+                _, bodies = frames(b"x", client="client", job=f"b{i}:b:i0")
+                for body in bodies:
+                    self.deliver(body)
             self.eof(2, "image_0", 2, 2, 2)
             self.eof(2, "image_1", 0, 2, 0)
             self.eof(3, "join", 1, 1, 1)
@@ -197,6 +207,7 @@ class GatewayReturnPathTest(unittest.TestCase):
             gateway, client = socket.socketpair()
             with gateway, client:
                 results = Results(lambda: None, {q: 1 for q in range(1, 6)})
+                self.addCleanup(results.close)
                 published = []
                 publisher = Mock()
 
