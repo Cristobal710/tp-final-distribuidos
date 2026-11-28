@@ -9,18 +9,21 @@ from words import extract_words
 STOP_POLL_SECONDS = 1
 
 
-# Un texto con sus palabras ya sacadas, que es lo que reciben las salidas de cada consulta.
+# Un texto con sus palabras ya sacadas, que es lo que reciben las salidas de cada consulta. batch_id es el msg_id del
+# batch del que salio, igual para todos los textos de un batch, y las salidas lo usan para ponerle ids a sus mensajes.
 class ProcessedText(NamedTuple):
     url: Optional[str]
     until_2020: Optional[bool]
     language: Optional[str]
     words: List[str]
+    batch_id: Optional[str] = None
 
 
 # Procesa los textos de los clientes con un hilo de datos y coordina los EOF de los clasificadores con los demas
 # Text processor en un hilo de control. Cada consulta que lo usa aporta una salida con estos metodos:
 #   send_batch(client_id, gateway_id, texts, msg_id) -> {cola: mensajes mandados}
-#   send_eofs(client_id, sent, encode) -> manda encode(cantidad, query=None) a cada cola
+#   send_eofs(client_id, sent, encode) -> manda encode(cantidad, query=None, name=None) a cada cola; las salidas que
+#                                         ponen ids en sus EOF pasan name, el nombre de la cola, para armar el msg_id
 #   close()
 class TextProcessor:
 
@@ -107,7 +110,8 @@ class TextProcessor:
     # Saca las palabras de un batch, se las da a cada salida y lo cuenta, o manda un LATE_EOF si el cliente ya habia terminado.
     def _process_texts(self, client_id, gateway_id, texts, msg_id=None):
         processed_texts = [
-            ProcessedText(text.url, text.until_2020, text.language, extract_words(text.abstract, self._stop_words))
+            ProcessedText(text.url, text.until_2020, text.language, extract_words(text.abstract, self._stop_words),
+                          msg_id)
             for text in texts
         ]
         sent = {}
@@ -120,8 +124,9 @@ class TextProcessor:
                 output.send_eofs(
                     client_id,
                     sent,
-                    lambda count, query=None: internal.encode_late_eof(
-                        client_id, gateway_id, self._origin, 1, count, query
+                    lambda count, query=None, name=None: internal.encode_late_eof(
+                        client_id, gateway_id, self._origin, 1, count, query,
+                        msg_id=f"{self._origin}:late:{msg_id or self._processed_messages}:{name}" if name else None,
                     ),
                 )
             logging.info(f"Cliente {client_id}: batch tardío, LATE_EOF enviado")
@@ -153,8 +158,9 @@ class TextProcessor:
             output.send_eofs(
                 client_id,
                 sent,
-                lambda count, query=None: internal.encode_eof(
-                    client_id, gateway_id, self._origin, processed, total, count, query
+                lambda count, query=None, name=None: internal.encode_eof(
+                    client_id, gateway_id, self._origin, processed, total, count, query,
+                    msg_id=f"{self._origin}:eof:{name}" if name else None,
                 ),
             )
         self._classifiers.forget(client_id)

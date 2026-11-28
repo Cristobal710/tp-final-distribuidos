@@ -126,6 +126,33 @@ class ResultsDeliveryTest(unittest.TestCase):
         self.failed.assert_not_called()
         self.assertEqual(self.receiver.rows, {1: 1, 2: 0, 3: 0, 4: 0, 5: 0})
 
+    def test_a_repeated_eof_of_a_finished_q3_or_q4_is_ignored(self):
+        self.results.finish_input("client")
+        for query in (3, 4):
+            self.deliver(internal.encode_results("client", 0, query, [["word"]], f"q{query}:0"))
+            self.deliver(internal.encode_eof("client", 0, f"origin_{query}", 1, 1, 1, query))
+            self.assertIn(query, self.session.finished_queries)
+            self.deliver(internal.encode_eof("client", 0, f"origin_{query}", 1, 1, 1, query))
+            self.deliver(internal.encode_results("client", 0, query, [["word"]], f"q{query}:0"))
+        self.assertFalse(self.session.failed)
+
+    def test_new_data_after_a_finished_q3_or_q4_still_fails_the_session(self):
+        for query in (3, 4):
+            with self.subTest(query=query):
+                session = self.results.register(f"client_{query}", self.gateway)
+                self.results.finish_input(f"client_{query}")
+                self.deliver(internal.encode_results(f"client_{query}", 0, query, [["word"]], f"q{query}:0"))
+                self.deliver(internal.encode_eof(f"client_{query}", 0, "origin", 1, 1, 1, query))
+                self.deliver(internal.encode_results(f"client_{query}", 0, query, [["other"]], f"q{query}:1"))
+                self.assertTrue(session.failed)
+
+    def test_an_eof_that_changes_a_finished_q3_still_fails_the_session(self):
+        self.results.finish_input("client")
+        self.deliver(internal.encode_results("client", 0, 3, [["word"]], "q3:0"))
+        self.deliver(internal.encode_eof("client", 0, "origin", 1, 1, 1, 3))
+        self.deliver(internal.encode_late_eof("client", 0, "origin", 1, 2, 3))
+        self.assertTrue(self.session.failed)
+
     def test_query_ids_are_scoped_and_duplicate_urls_remain_distinct_jobs(self):
         self.receiver.start()
         try:

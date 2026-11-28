@@ -637,6 +637,10 @@ services:
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/word_counter_0:/data
 
   word_counter_1:
     build:
@@ -652,6 +656,10 @@ services:
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/word_counter_1:/data
 
   word_counter_2:
     build:
@@ -667,6 +675,10 @@ services:
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/word_counter_2:/data
 
   word_counter_3:
     build:
@@ -682,6 +694,10 @@ services:
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/word_counter_3:/data
 
   word_counter_4:
     build:
@@ -697,6 +713,10 @@ services:
       TEXT_PROCESSOR_AMOUNT: 5
       JOIN_Q3_AMOUNT: 5
       TOP20_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/word_counter_4:/data
 
   join_q3_0:
     build:
@@ -710,6 +730,10 @@ services:
       JOIN_Q3_ID: 0
       HEARTBEAT_NAME: join_q3_0
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/join_q3_0:/data
 
   join_q3_1:
     build:
@@ -723,6 +747,10 @@ services:
       JOIN_Q3_ID: 1
       HEARTBEAT_NAME: join_q3_1
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/join_q3_1:/data
 
   join_q3_2:
     build:
@@ -736,6 +764,10 @@ services:
       JOIN_Q3_ID: 2
       HEARTBEAT_NAME: join_q3_2
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/join_q3_2:/data
 
   join_q3_3:
     build:
@@ -749,6 +781,10 @@ services:
       JOIN_Q3_ID: 3
       HEARTBEAT_NAME: join_q3_3
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/join_q3_3:/data
 
   join_q3_4:
     build:
@@ -762,6 +798,10 @@ services:
       JOIN_Q3_ID: 4
       HEARTBEAT_NAME: join_q3_4
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/join_q3_4:/data
 
   top20_0:
     build:
@@ -775,6 +815,10 @@ services:
       TOP20_ID: 0
       HEARTBEAT_NAME: top20_0
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/top20_0:/data
 
   top20_1:
     build:
@@ -788,6 +832,10 @@ services:
       TOP20_ID: 1
       HEARTBEAT_NAME: top20_1
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/top20_1:/data
 
   top20_2:
     build:
@@ -801,6 +849,10 @@ services:
       TOP20_ID: 2
       HEARTBEAT_NAME: top20_2
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/top20_2:/data
 
   top20_3:
     build:
@@ -814,6 +866,10 @@ services:
       TOP20_ID: 3
       HEARTBEAT_NAME: top20_3
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/top20_3:/data
 
   top20_4:
     build:
@@ -827,6 +883,10 @@ services:
       TOP20_ID: 4
       HEARTBEAT_NAME: top20_4
       WORD_COUNTER_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/top20_4:/data
 
   monitor_0:
     build:

@@ -97,10 +97,45 @@ class WordsOutputTest(unittest.TestCase):
 
     def test_eofs_go_to_every_shard_with_what_each_one_received(self):
         output = self.make(shards=3)
-        output.send_eofs("c1", {"palabras.1": 4}, lambda count, query=None: internal.encode_eof("c1", 0, "tp", 5, 6, count, query))
+        output.send_eofs("c1", {"palabras.1": 4}, lambda count, query=None, name=None: internal.encode_eof("c1", 0, "tp", 5, 6, count, query))
         self.assertEqual(
             [[value["sent"] for _, value in queue.eofs()] for queue in self.queues], [[0], [4], [0]]
         )
+
+    def test_eofs_are_asked_to_name_the_queue_they_go_to_so_that_their_ids_can_tell_them_apart(self):
+        output = self.make(shards=2)
+        names = []
+        output.send_eofs("c1", {}, lambda count, query=None, name=None: names.append(name) or internal.encode_eof(
+            "c1", 0, "tp", 0, 0, count, query, msg_id=f"tp:eof:{name}"))
+        self.assertEqual(names, ["palabras.0", "palabras.1"])
+        self.assertEqual([[value["msg_id"] for _, value in queue.eofs()] for queue in self.queues],
+                         [["tp:eof:palabras.0"], ["tp:eof:palabras.1"]])
+
+    def test_every_message_has_an_id_made_of_the_batch_the_shard_and_the_message_number(self):
+        output = self.make(shards=2, max_rows=2)
+        output.send_batch("c1", 0, [self.processed("en", [f"palabra{i}" for i in range(12)])._replace(batch_id="b7:t")])
+        for shard, queue in enumerate(self.queues):
+            ids = [value["msg_id"] for value in queue.data()]
+            self.assertEqual(ids, [f"b7:t:w{shard}.{part}" for part in range(len(ids))])
+            self.assertTrue(ids)
+
+    def test_a_batch_that_is_processed_again_makes_the_same_messages_with_the_same_ids(self):
+        words = ["sol", "luna", "mar", "tierra", "aire", "fuego"]
+        made = []
+        for order in (words, list(reversed(words))):
+            output = self.make(shards=2, max_rows=1)
+            output.send_batch("c1", 0, [self.processed("en", order)._replace(batch_id="b3:t")])
+            made.append([[(value["msg_id"], [row.word for row in value["words"]]) for value in queue.data()]
+                         for queue in self.queues])
+        self.assertEqual(made[0], made[1])
+        self.assertEqual(sorted(word for shard in made[0] for _, group in shard for word in group), sorted(words))
+
+    def test_without_a_batch_id_it_makes_up_ids_that_do_not_repeat(self):
+        output = self.make(shards=1)
+        output.send_batch("c1", 0, [self.processed("en", ["sol"])])
+        output.send_batch("c1", 0, [self.processed("en", ["luna"])])
+        ids = [value["msg_id"] for value in self.queues[0].data()]
+        self.assertEqual(len(set(ids)), 2)
 
 
 class TextProcessorTest(unittest.TestCase):

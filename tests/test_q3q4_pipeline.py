@@ -5,11 +5,11 @@ from collections import Counter
 
 from common.protocol import internal
 from common.protocol.internal import MsgType
-from common.storage import ClientFiles
 from join_q3 import JoinQ3
-from tests.q3q4_fakes import FakeControlInput, FakeInputQueue, FakeTextQueue, noop
+from tests.q3q4_fakes import FakeControlInput, FakeInputQueue, FakeTextQueue, NodeEnvironment, noop, run_stage
 from text_processor import TextProcessor
 from top20 import Top20
+from word_buckets import WordBuckets
 from word_counter import WordCounter
 from words import extract_words
 from words_output import WordsOutput
@@ -68,7 +68,8 @@ def oracle(articles):
     return sorted(english & french), top
 
 
-# Arma lo que mandarian dos clasificadores a la cola de texto para un cliente: sus textos y su EOF cada uno.
+# Arma lo que mandarian dos clasificadores a la cola de texto para un cliente: sus textos y su EOF cada uno. Cada texto
+# lleva el id del batch del que salio, como lo pone el clasificador, por ejemplo b3:t.
 def classifier_streams(client_id, gateway_id, articles, batch_size):
     batches = [articles[i:i + batch_size] for i in range(0, len(articles), batch_size)]
     streams = []
@@ -77,11 +78,12 @@ def classifier_streams(client_id, gateway_id, articles, batch_size):
         stream = [
             internal.encode_texts(client_id, gateway_id, [
                 internal.Text(f"https://wiki/{classifier}/{i}", abstract, True, language) for abstract, language in batch
-            ])
+            ], msg_id=f"b{classifier + 2 * i}:t")
             for i, batch in enumerate(mine)
         ]
         stream.append(internal.encode_eof(
-            client_id, gateway_id, f"classifier_{classifier}", len(mine), len(batches), len(mine)
+            client_id, gateway_id, f"classifier_{classifier}", len(mine), len(batches), len(mine),
+            msg_id=f"classifier_{classifier}:eof:texto",
         ))
         streams.append(stream)
     return streams
@@ -127,26 +129,39 @@ class PipelineTest(unittest.TestCase):
         if delayed is not None:
             late_processor = self.processors[0]
             late_processor._on_message(delayed, noop, noop)
-        join_queues, top_queues, results = [RawQueue()], [RawQueue()], {}
+        outputs = {"join_q3.0": RawQueue(), "top20.0": RawQueue()}
+        results = {}
 
-        def open_results_queue(gateway_id):
-            results.setdefault(gateway_id, RawQueue())
-            return results[gateway_id]
+        def open_output(destination):
+            return outputs[destination]
+
+        def open_results(destination):
+            return results.setdefault(int(destination.rpartition(".")[2]), RawQueue())
+
+        def node_environment():
+            environment = NodeEnvironment()
+            self.addCleanup(environment.cleanup)
+            return environment
 
         for counter_id in range(WORD_COUNTERS):
+            environment = node_environment()
+            queue = FakeInputQueue(shard_queues[counter_id].messages)
             counter = WordCounter(
-                counter_id, FakeInputQueue(shard_queues[counter_id].messages),
-                [ClientFiles(self.directory.name, f"wc{counter_id}_{bucket}") for bucket in range(4)], join_queues, top_queues,
-                TEXT_PROCESSORS, TOP_SIZE, 5, 1_000_000,
+                counter_id, lambda: queue, open_output, WordBuckets(environment.bucket_files(f"wc{counter_id}", 4)),
+                "join_q3", 1, "top20", 1, TEXT_PROCESSORS, TOP_SIZE, 5, 1_000_000,
+                environment.journal(), environment.payloads(), retry_seconds=0,
             )
             with self.assertLogs(level="INFO"):
-                counter.run()
-        join = JoinQ3(0, FakeInputQueue(join_queues[0].messages), ClientFiles(self.directory.name, "join"),
-                      open_results_queue, WORD_COUNTERS, 4, 1_000_000)
-        top = Top20(0, FakeInputQueue(top_queues[0].messages), open_results_queue, WORD_COUNTERS, TOP_SIZE)
+                run_stage(counter, queue)
+        join_environment, top_environment = node_environment(), node_environment()
+        join_queue, top_queue = FakeInputQueue(outputs["join_q3.0"].messages), FakeInputQueue(outputs["top20.0"].messages)
+        join = JoinQ3(0, lambda: join_queue, open_results, "resultados", WORD_COUNTERS, 4, 1_000_000,
+                      join_environment.journal(), join_environment.payloads(), retry_seconds=0)
+        top = Top20(0, lambda: top_queue, open_results, "resultados", WORD_COUNTERS, TOP_SIZE,
+                    top_environment.journal(), retry_seconds=0)
         with self.assertLogs(level="INFO"):
-            join.run()
-            top.run()
+            run_stage(join, join_queue)
+            run_stage(top, top_queue)
         return results
 
     # Devuelve, por cliente, las palabras de Q3 y el top de Q4 que llegaron y los EOF de cada consulta.

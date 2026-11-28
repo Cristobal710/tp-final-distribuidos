@@ -2,11 +2,9 @@ import unittest
 
 from common.protocol import articles, internal
 from common.protocol.internal import MsgType
+from q3q4.outputs import RowOutputs
 from q3q4.ranking import best_words, rank_key
-from q3q4.results_publisher import ResultsPublisher
-from q3q4.row_sender import RowSender
 from shard_summary import ShardSummary, total_counts
-from tests.q3q4_fakes import FakeOutputQueue
 
 
 def serialized_rows(*words):
@@ -63,70 +61,47 @@ class ShardSummaryTest(unittest.TestCase):
         self.assertEqual(summary.top, [])
 
 
-class RowSenderTest(unittest.TestCase):
+class RowOutputsTest(unittest.TestCase):
+
+    def made(self, outputs, rows, received=7, msg_type=MsgType.SHARED_WORDS, gateway_id=3):
+        return [(msg_id, internal.decode(message)) for msg_id, message in
+                outputs.messages(msg_type, "c1", gateway_id, rows, received, "s", "eof")]
 
     def test_splits_the_rows_and_closes_with_an_eof_that_counts_the_messages(self):
-        queue = FakeOutputQueue()
-        sent = RowSender("word_counter_1", 2, 1_000_000).send(
-            queue, MsgType.SHARED_WORDS, "c1", 3, serialized_rows("a", "b", "c"), 7)
-        self.assertEqual(sent, 2)
-        self.assertEqual([[row.word for row in value["shared_words"]] for value in queue.data()], [["a", "b"], ["c"]])
-        kind, eof = queue.sent[-1]
+        made = self.made(RowOutputs("word_counter_1", 2, 1_000_000), serialized_rows("a", "b", "c"))
+        self.assertEqual([msg_id for msg_id, _ in made], ["s0", "s1", "eof"])
+        self.assertEqual([[row.word for row in value["shared_words"]] for _, (_, value) in made[:2]], [["a", "b"], ["c"]])
+        _, (kind, eof) = made[-1]
         self.assertEqual(kind, MsgType.EOF)
         self.assertEqual((eof["origin"], eof["processed"], eof["total"], eof["sent"], eof["gateway_id"]),
                          ("word_counter_1", 7, 7, 2, 3))
         self.assertNotIn("query", eof)
 
-    def test_without_rows_it_only_sends_the_eof(self):
-        queue = FakeOutputQueue()
-        self.assertEqual(RowSender("x", 2, 100).send(queue, MsgType.SHARED_WORDS, "c1", 0, [], 4), 0)
-        self.assertEqual([kind for kind, _ in queue.sent], [MsgType.EOF])
-        self.assertEqual(queue.sent[0][1]["sent"], 0)
+    def test_every_message_carries_the_id_it_was_given(self):
+        for msg_id, (_, value) in self.made(RowOutputs("x", 1, 1_000_000), serialized_rows("a", "b")):
+            self.assertEqual(value["msg_id"], msg_id)
+
+    def test_without_rows_it_only_makes_the_eof(self):
+        made = self.made(RowOutputs("x", 2, 100), [], received=4)
+        self.assertEqual([(msg_id, kind) for msg_id, (kind, _) in made], [("eof", MsgType.EOF)])
+        self.assertEqual(made[0][1][1]["sent"], 0)
 
     def test_without_limits_all_the_rows_go_in_one_message(self):
-        queue = FakeOutputQueue()
-        sent = RowSender("x").send(queue, MsgType.SHARED_WORDS, "c1", 0, iter(serialized_rows("a", "b", "c")), 1)
-        self.assertEqual(sent, 1)
-        self.assertEqual(len(queue.data()[0]["shared_words"]), 3)
+        made = self.made(RowOutputs("x"), iter(serialized_rows("a", "b", "c")), received=1)
+        self.assertEqual([msg_id for msg_id, _ in made], ["s0", "eof"])
+        self.assertEqual(len(made[0][1][1]["shared_words"]), 3)
 
     def test_with_a_query_the_messages_and_the_eof_belong_to_it(self):
-        queue = FakeOutputQueue()
-        RowSender("join_q3_0", 10, 1_000_000, query=3).send(queue, MsgType.RESULTS, "c1", 0, serialized_rows("a"), 2)
-        self.assertEqual(queue.data()[0]["query"], 3)
-        self.assertEqual(queue.sent[-1][1]["query"], 3)
+        made = self.made(RowOutputs("join_q3_0", 10, 1_000_000, query=3), serialized_rows("a"), received=2,
+                         msg_type=MsgType.RESULTS)
+        self.assertEqual(made[0][1][1]["query"], 3)
+        self.assertEqual(made[-1][1][1]["query"], 3)
 
-
-class ResultsPublisherTest(unittest.TestCase):
-
-    def setUp(self):
-        self.queues = {}
-        self.opened = []
-
-        def open_queue(gateway_id):
-            self.opened.append(gateway_id)
-            self.queues[gateway_id] = FakeOutputQueue()
-            return self.queues[gateway_id]
-
-        self.publisher = ResultsPublisher(open_queue, "top20_0", 4)
-
-    def test_opens_the_queue_of_a_gateway_once_and_only_when_it_is_used(self):
-        self.assertEqual(self.opened, [])
-        self.publisher.publish("c1", 2, serialized_rows("a"), 1)
-        self.publisher.publish("c2", 2, serialized_rows("b"), 1)
-        self.assertEqual(self.opened, [2])
-
-    def test_each_gateway_gets_its_own_results_and_eof_of_the_query(self):
-        self.publisher.publish("c1", 0, serialized_rows("a"), 1)
-        self.publisher.publish("c2", 1, [], 1)
-        self.assertEqual([kind for kind, _ in self.queues[0].sent], [MsgType.RESULTS, MsgType.EOF])
-        self.assertEqual([kind for kind, _ in self.queues[1].sent], [MsgType.EOF])
-        self.assertEqual(self.queues[0].sent[-1][1]["query"], 4)
-
-    def test_close_closes_every_queue_it_opened(self):
-        self.publisher.publish("c1", 0, [], 0)
-        self.publisher.publish("c1", 1, [], 0)
-        self.publisher.close()
-        self.assertTrue(all(queue.closed for queue in self.queues.values()))
+    def test_the_messages_are_the_same_every_time_they_are_made(self):
+        outputs = RowOutputs("x", 2, 1_000_000)
+        rows = serialized_rows("a", "b", "c", "d", "e")
+        self.assertEqual(list(outputs.messages(MsgType.SHARED_WORDS, "c1", 0, rows, 5, "s", "eof")),
+                         list(outputs.messages(MsgType.SHARED_WORDS, "c1", 0, rows, 5, "s", "eof")))
 
 
 if __name__ == "__main__":

@@ -94,6 +94,45 @@ class RecoveryLogTest(LogFixture):
             JsonlRecoveryLog(self.directory.name).append("client", {})
 
 
+class RecoveryLogReadTest(LogFixture):
+    def test_read_gives_the_records_of_one_client_in_order(self):
+        self.log.append("a", {"n": 1})
+        self.log.append("b", {"n": 2})
+        self.log.append("a", {"n": 3})
+        self.assertEqual(list(self.log.read("a")), [{"n": 1}, {"n": 3}])
+        self.assertEqual(list(self.log.read("b")), [{"n": 2}])
+
+    def test_read_includes_what_was_written_before_and_after_a_restart(self):
+        self.log.append("a", {"n": 1})
+        self.reboot()
+        self.log.append("a", {"n": 2})
+        self.assertEqual(list(self.log.read("a")), [{"n": 1}, {"n": 2}])
+
+    def test_an_unknown_or_finished_client_has_no_records(self):
+        self.log.append("a", {"n": 1})
+        self.log.finish("a")
+        self.assertEqual(list(self.log.read("a")), [])
+        self.assertEqual(list(self.log.read("never")), [])
+
+    def test_read_needs_the_log_to_be_recovered(self):
+        log = JsonlRecoveryLog(self.directory.name)
+        with self.assertRaises(RuntimeError):
+            list(log.read("a"))
+
+    def test_read_does_not_ignore_a_corrupt_record(self):
+        self.log.append("a", {"n": 1})
+        path = self.client_path()
+        path.write_bytes(path.read_bytes().replace(b'"n":1', b'"n":2'))
+        with self.assertRaises(ValueError):
+            list(self.log.read("a"))
+
+    def test_read_rejects_a_journal_that_belongs_to_another_client(self):
+        self.log.append("a", {"n": 1})
+        (Path(self.directory.name) / self.log._path("b").name).write_bytes(self.client_path().read_bytes())
+        with self.assertRaises(ValueError):
+            list(self.log.read("b"))
+
+
 class OutputQueueTest(LogFixture):
     def test_pending_outputs_replay_exact_bodies_and_confirmations_per_route(self):
         record = {"type": "INPUT_COMMITTED", "outputs": [

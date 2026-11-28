@@ -1,44 +1,45 @@
-import os
-import tempfile
 import unittest
 
 from common import partition
-from common.protocol import articles, internal
+from common.protocol import articles, external, internal
 from common.protocol.internal import MsgType
-from common.storage import ClientFiles
-from tests.q3q4_fakes import FakeInputQueue, FakeOutputQueue
+from tests.q3q4_fakes import FakeInputQueue, NodeEnvironment, run_stage, unique_id
+from word_buckets import WordBuckets
 from word_counter import WordCounter
 
 
-def words_message(client_id, *words, gateway_id=0):
+def words_message(client_id, *words, gateway_id=0, msg_id=None):
     rows = [articles.encode_row(internal.Word(*word)) for word in words]
-    return internal.encode_serialized_rows(MsgType.WORDS, client_id, gateway_id, rows)
+    fields = {"msg_id": external.serialize(msg_id or unique_id("w"))}
+    return internal.encode_serialized_rows(MsgType.WORDS, client_id, gateway_id, rows, fields)
 
 
-def eof_message(client_id, origin, processed, total, sent, gateway_id=0):
-    return internal.encode_eof(client_id, gateway_id, origin, processed, total, sent)
+def eof_message(client_id, origin, processed, total, sent, gateway_id=0, msg_id=None):
+    return internal.encode_eof(client_id, gateway_id, origin, processed, total, sent, msg_id=msg_id or unique_id("eof"))
 
 
-def late_eof_message(client_id, origin, processed, sent, gateway_id=0):
-    return internal.encode_late_eof(client_id, gateway_id, origin, processed, sent)
+def late_eof_message(client_id, origin, processed, sent, gateway_id=0, msg_id=None):
+    return internal.encode_late_eof(client_id, gateway_id, origin, processed, sent, msg_id=msg_id or unique_id("late"))
 
 
 class WordCounterTest(unittest.TestCase):
 
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
+        self.env = NodeEnvironment()
+        self.addCleanup(self.env.cleanup)
 
     def run_counter(self, *events, text_processors=2, joins=1, tops=1, top_size=3, max_rows=100, buckets=3):
+        self.env.reset()
         self.input = FakeInputQueue(events)
-        self.joins = [FakeOutputQueue() for _ in range(joins)]
-        self.tops = [FakeOutputQueue() for _ in range(tops)]
-        self.buckets = [ClientFiles(self.directory.name, f"word_counter_1_{bucket}") for bucket in range(buckets)]
+        self.joins = [self.env.output(f"join_q3.{i}") for i in range(joins)]
+        self.tops = [self.env.output(f"top20.{i}") for i in range(tops)]
         self.counter = WordCounter(
-            1, self.input, self.buckets, self.joins, self.tops, text_processors, top_size, max_rows, 1_000_000
+            1, lambda: self.input, self.env.open_output, WordBuckets(self.env.bucket_files("word_counter_1", buckets)),
+            "join_q3", joins, "top20", tops, text_processors, top_size, max_rows, 1_000_000,
+            self.env.journal(), self.env.payloads(), retry_seconds=0,
         )
         with self.assertLogs(level="INFO"):
-            self.counter.run()
+            run_stage(self.counter, self.input)
 
     def shared_words(self, queue):
         return sorted(row.word for value in queue.data() for row in value["shared_words"])
@@ -54,8 +55,6 @@ class WordCounterTest(unittest.TestCase):
         )
         self.assertEqual(self.joins[0].sent, [])
         self.assertEqual(self.tops[0].sent, [])
-        for name in os.listdir(self.directory.name):
-            os.remove(os.path.join(self.directory.name, name))
         self.run_counter(
             words_message("c1", ("sol", 1, True, True)),
             eof_message("c1", "text_processor_0", 1, 2, 2),
@@ -153,19 +152,16 @@ class WordCounterTest(unittest.TestCase):
         )
         self.assertEqual(self.shared_words(self.joins[0]), [])
         self.assertEqual([v["client_id"] for _, v in self.joins[0].eofs()], ["c1", "c2"])
-        self.assertEqual(os.listdir(self.directory.name), [])
+        self.assertEqual(self.env.leftovers(), [])
 
-    def test_every_appearance_of_a_word_is_stored_in_the_file_of_its_bucket(self):
+    def test_every_appearance_of_a_word_is_kept_until_the_client_is_closed(self):
         words = [f"palabra{i}" for i in range(30)]
         self.run_counter(
             words_message("c1", *[(word, 1, True, False) for word in words]),
             words_message("c1", *[(word, 1, False, True) for word in words[:10]]),
             buckets=4,
         )
-        for bucket, files in enumerate(self.buckets):
-            stored = [row[0] for row in files.read("c1")]
-            self.assertTrue(all(partition.bucket_of(word, 4) == bucket for word in stored))
-        stored = sorted(row[0] for files in self.buckets for row in files.read("c1"))
+        stored = sorted(row[0] for rows in self.counter._stored_data("c1") for row in rows)
         self.assertEqual(stored, sorted(words + words[:10]))
 
     def test_the_result_does_not_depend_on_the_amount_of_buckets(self):
@@ -177,8 +173,6 @@ class WordCounterTest(unittest.TestCase):
         ]
         results = []
         for buckets in (1, 5, 16):
-            for name in os.listdir(self.directory.name):
-                os.remove(os.path.join(self.directory.name, name))
             self.run_counter(*events, top_size=5, buckets=buckets)
             results.append((self.shared_words(self.joins[0]), self.top_words(self.tops[0])))
         self.assertEqual(results[0], results[1])

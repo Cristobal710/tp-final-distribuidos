@@ -65,7 +65,17 @@ class GenerateComposeTest(unittest.TestCase):
         compose = render(BASE | {"CLASSIFIER_AMOUNT": 3})
         for replica in range(3):
             self.assertIn(f"./.state/classifier_{replica}:/data", compose)
-        self.assertEqual(compose.count("      DATA_DIR: /data"), 3 + 2 + 2 + 2 + 2)
+        # Nodos con estado: 3 clasificadores, 2 filtros, 2 descargadores, 2 average, 2 comparator,
+        # 2 contadores de palabras, 1 join y 1 top 20.
+        self.assertEqual(compose.count("      DATA_DIR: /data"), 3 + 2 + 2 + 2 + 2 + 2 + 1 + 1)
+
+    def test_each_word_counter_join_and_top_has_its_own_persistent_directory_and_outbox_limit(self):
+        compose = render(BASE | {"WORD_COUNTER_AMOUNT": 3, "JOIN_Q3_AMOUNT": 2, "TOP20_AMOUNT": 2})
+        for name, amount in (("word_counter", 3), ("join_q3", 2), ("top20", 2)):
+            for replica in range(amount):
+                self.assertIn(f"./.state/{name}_{replica}:/data", compose)
+        # 2 clasificadores, 2 filtros, 2 descargadores, 3 contadores, 2 joins y 2 tops.
+        self.assertEqual(compose.count("      OUTBOX_MAX_PENDING_BYTES: "), 2 + 2 + 2 + 3 + 2 + 2)
 
     def test_every_node_knows_its_own_name_for_the_heartbeat(self):
         compose = render(BASE)

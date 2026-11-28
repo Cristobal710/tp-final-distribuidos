@@ -127,6 +127,17 @@ class JsonlRecoveryLog(RecoveryLog):
         self._write(path, client_id, record, sequence)
         self._sequences[client_id] = sequence + 1
 
+    # Vuelve a leer los registros de un cliente con las mismas validaciones que recover. Un cliente desconocido o
+    # terminado no tiene registros.
+    def read(self, client_id):
+        self._assert_ready()
+        if client_id in self._finished:
+            return
+        for data in self._read(self._path(client_id)):
+            if data["client_id"] != client_id or not isinstance(data["record"], dict):
+                raise ValueError(f"Registro de otro cliente en el journal de {client_id}")
+            yield data["record"]
+
     def finish(self, client_id):
         self._assert_ready()
         path = self._path(client_id)

@@ -1,7 +1,18 @@
+import itertools
+import tempfile
 import threading
+from pathlib import Path
 
 from common.protocol import internal
 from common.protocol.internal import MsgType
+from common.storage import ClientFiles, JsonlRecoveryLog, PayloadStore
+
+_message_numbers = itertools.count()
+
+
+# Id que no se repite, para los mensajes de prueba que no necesitan uno en particular.
+def unique_id(prefix="m"):
+    return f"{prefix}{next(_message_numbers)}"
 
 
 # Funcion que no hace nada, para usar como ack y nack.
@@ -30,23 +41,93 @@ class FakeOutputQueue:
         return [(kind, value) for kind, value in self.sent if kind in (MsgType.EOF, MsgType.LATE_EOF)]
 
 
-# Cola de entrada falsa de un solo hilo que entrega los mensajes en orden.
+# Cola de entrada falsa de un solo hilo que entrega los mensajes en orden y corre lo que se le pidio ejecutar en su hilo.
 class FakeInputQueue:
 
     def __init__(self, messages=()):
         self.messages = list(messages)
         self.acks = 0
         self.stopped = False
+        self.closed = False
+        self.pending = []
 
     def start_consuming(self, callback):
         for message in self.messages:
+            self._run_pending()
             callback(message, self._ack, noop)
+        self._run_pending()
 
     def stop_consuming(self):
         self.stopped = True
 
+    def close(self):
+        self.closed = True
+
+    def run_in_consumer_thread(self, callback):
+        self.pending.append(callback)
+
+    def _run_pending(self):
+        while self.pending:
+            self.pending.pop(0)()
+
     def _ack(self):
         self.acks += 1
+
+
+# Directorios y colas de salida falsas de un nodo con estado, como los que le da su main: un journal, un almacen de
+# payloads y una carpeta para archivos temporales. reset() empieza de cero con directorios nuevos.
+class NodeEnvironment:
+
+    def __init__(self):
+        self.directory = None
+        self.queues = {}
+        self.opened = []
+        self.reset()
+
+    def reset(self):
+        self.cleanup()
+        self.directory = tempfile.TemporaryDirectory()
+        self.queues = {}
+        self.opened = []
+
+    def cleanup(self):
+        if self.directory is not None:
+            self.directory.cleanup()
+            self.directory = None
+
+    def journal(self):
+        return JsonlRecoveryLog(Path(self.directory.name) / "journal")
+
+    def payloads(self):
+        return PayloadStore(Path(self.directory.name) / "payloads")
+
+    def bucket_files(self, name, amount):
+        return [ClientFiles(Path(self.directory.name) / "closing", f"{name}_{bucket}") for bucket in range(amount)]
+
+    # Devuelve la cola falsa de un destino, creandola la primera vez que se pide.
+    def output(self, destination):
+        return self.queues.setdefault(destination, FakeOutputQueue())
+
+    # Abre la cola de un destino como lo hace un nodo: solo cuando va a mandar algo. Registra las que se abrieron.
+    def open_output(self, destination):
+        self.opened.append(destination)
+        return self.output(destination)
+
+    # Archivos que le quedan al nodo, sin contar la marca de clientes terminados del journal. Despues de terminar a
+    # todos sus clientes no tiene que quedar ninguno.
+    def leftovers(self):
+        root = Path(self.directory.name)
+        return sorted(str(path.relative_to(root)) for path in root.rglob("*")
+                      if path.is_file() and path.name != "finished_clients.jsonl")
+
+
+# Corre un nodo como lo hace run(), pero en el hilo de la prueba: recupera, consume toda la cola de entrada y despues
+# termina lo que quedo pendiente (cerrar clientes y mandar salidas).
+def run_stage(stage, input_queue):
+    stage.recover()
+    stage._input_queue = input_queue
+    input_queue.start_consuming(stage._on_message)
+    stage.drain()
 
 
 # Entrada de control falsa, como la del clasificador: entrega al callback lo que le mandan.

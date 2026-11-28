@@ -1,47 +1,54 @@
-import os
-import tempfile
 import unittest
 
-from common.protocol import articles, internal
+from common.protocol import articles, external, internal
 from common.protocol.internal import MsgType
-from common.storage import ClientFiles
 from join_q3 import JoinQ3
-from tests.q3q4_fakes import FakeInputQueue, FakeOutputQueue
+from tests.q3q4_fakes import FakeInputQueue, NodeEnvironment, run_stage, unique_id
 from top20 import Top20
 
 
-def shared_message(client_id, *words, gateway_id=0):
+def with_id(msg_id, prefix):
+    return {"msg_id": external.serialize(msg_id or unique_id(prefix))}
+
+
+def shared_message(client_id, *words, gateway_id=0, msg_id=None):
     rows = [articles.encode_row(internal.SharedWord(word)) for word in words]
-    return internal.encode_serialized_rows(MsgType.SHARED_WORDS, client_id, gateway_id, rows)
+    return internal.encode_serialized_rows(MsgType.SHARED_WORDS, client_id, gateway_id, rows, with_id(msg_id, "s"))
 
 
-def top_message(client_id, *tops, gateway_id=0):
+def top_message(client_id, *tops, gateway_id=0, msg_id=None):
     rows = [articles.encode_row(internal.WordCount(*top)) for top in tops]
-    return internal.encode_serialized_rows(MsgType.TOP_WORDS, client_id, gateway_id, rows)
+    return internal.encode_serialized_rows(MsgType.TOP_WORDS, client_id, gateway_id, rows, with_id(msg_id, "t"))
 
 
-def eof_message(client_id, origin, received, sent, gateway_id=0):
-    return internal.encode_eof(client_id, gateway_id, origin, received, received, sent)
+def eof_message(client_id, origin, received, sent, gateway_id=0, msg_id=None):
+    return internal.encode_eof(client_id, gateway_id, origin, received, received, sent, msg_id=msg_id or unique_id("eof"))
+
+
+# Abre la cola de resultados de un gateway como lo hace un nodo y la anota en results, por numero de gateway.
+def results_opener(test):
+    def open_output(destination):
+        queue = test.env.open_output(destination)
+        test.results[int(destination.rpartition(".")[2])] = queue
+        return queue
+
+    return open_output
 
 
 class JoinQ3Test(unittest.TestCase):
 
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
-        self.addCleanup(self.directory.cleanup)
+        self.env = NodeEnvironment()
+        self.addCleanup(self.env.cleanup)
 
     def run_join(self, *events, word_counters=2, max_rows=100):
+        self.env.reset()
         self.input = FakeInputQueue(events)
         self.results = {}
-
-        def open_results_queue(gateway_id):
-            self.results[gateway_id] = FakeOutputQueue()
-            return self.results[gateway_id]
-
-        self.join = JoinQ3(0, self.input, ClientFiles(self.directory.name, "join_q3_0"), open_results_queue,
-                           word_counters, max_rows, 1_000_000)
+        self.join = JoinQ3(0, lambda: self.input, results_opener(self), "resultados", word_counters, max_rows,
+                           1_000_000, self.env.journal(), self.env.payloads(), retry_seconds=0)
         with self.assertLogs(level="INFO"):
-            self.join.run()
+            run_stage(self.join, self.input)
 
     def words_of(self, gateway_id):
         return [row[0] for value in self.results[gateway_id].data() for row in value["rows"]]
@@ -95,22 +102,23 @@ class JoinQ3Test(unittest.TestCase):
         )
         self.assertEqual(self.words_of(0), ["sol"])
         self.assertEqual(self.words_of(1), ["luna"])
-        self.assertEqual(os.listdir(self.directory.name), [])
+        self.assertEqual(self.env.leftovers(), [])
 
 
 class Top20Test(unittest.TestCase):
 
+    def setUp(self):
+        self.env = NodeEnvironment()
+        self.addCleanup(self.env.cleanup)
+
     def run_top(self, *events, word_counters=2, top_size=3):
+        self.env.reset()
         self.input = FakeInputQueue(events)
         self.results = {}
-
-        def open_results_queue(gateway_id):
-            self.results[gateway_id] = FakeOutputQueue()
-            return self.results[gateway_id]
-
-        self.top = Top20(0, self.input, open_results_queue, word_counters, top_size)
+        self.top = Top20(0, lambda: self.input, results_opener(self), "resultados", word_counters, top_size,
+                         self.env.journal(), retry_seconds=0)
         with self.assertLogs(level="INFO"):
-            self.top.run()
+            run_stage(self.top, self.input)
 
     def rows_of(self, gateway_id):
         return [tuple(row) for value in self.results[gateway_id].data() for row in value["rows"]]
