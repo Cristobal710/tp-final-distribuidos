@@ -142,6 +142,8 @@ c.close()
             print(name + '\n' + command('docker', 'logs', name, check=False), flush=True)
         raise
     finally:
+        # Disable supervision before intentionally removing its watched workers.
+        command('docker', 'stop', '-t', '35', monitor, check=False, timeout=45)
         command('docker', 'rm', '-f', *owned, check=False, timeout=60)
         command('docker', 'volume', 'rm', volume, check=False)
         command('docker', 'network', 'rm', prefix, check=False)

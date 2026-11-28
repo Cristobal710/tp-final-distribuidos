@@ -11,6 +11,7 @@ COORDINATOR = "COORDINATOR"
 FOLLOWER = "seguidor"
 ELECTING = "eligiendo"
 LEADER = "lider"
+MAX_RECEIVE_BATCH = 128
 
 
 class Bully:
@@ -33,6 +34,7 @@ class Bully:
         self._next_ping, self._sequence = 0.0, 0
         self._last_seen = {}
         self._stopping = False
+        self._receive_backlog = False
 
     @property
     def role(self):
@@ -45,9 +47,22 @@ class Bully:
     def run(self):
         self.start()
         while not self._stopping:
-            received = self._transport.receive(min(0.5, self._wait_seconds()))
-            if received is not None:
+            received = (self._transport.receive_nowait() if self._receive_backlog else
+                        self._transport.receive(min(0.5, self._wait_seconds())))
+            if self._stopping:
+                break
+            handled = 0
+            while received is not None and not self._stopping:
                 self.handle(*received)
+                handled += 1
+                if self._stopping or handled == MAX_RECEIVE_BATCH:
+                    break
+                received = self._transport.receive_nowait()
+            if self._stopping:
+                break
+            # A full batch may leave healthy replies waiting. Keep probes and
+            # stop handling active, but defer expiry until the backlog clears.
+            self._receive_backlog = handled == MAX_RECEIVE_BATCH
             self.tick()
 
     def stop(self):
@@ -83,7 +98,8 @@ class Bully:
 
     def tick(self):
         now = self._clock()
-        if self._role == ELECTING and now >= self._election_deadline:
+        if (not self._receive_backlog and self._role == ELECTING
+                and now >= self._election_deadline):
             if self._answered:
                 self._start_election()
             else:
@@ -172,10 +188,11 @@ class Bully:
 
     def _watch_leader(self, now):
         if self._leader is None:
-            self._start_election()
+            if not self._receive_backlog:
+                self._start_election()
             return
         leader = self._monitors[self._leader]
-        if now - self._last_seen.get(leader, now) > self._timeout:
+        if not self._receive_backlog and now - self._last_seen.get(leader, now) > self._timeout:
             self._start_election()
             return
         self._ping(leader)

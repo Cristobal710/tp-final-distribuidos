@@ -16,6 +16,9 @@ up: compose
 .PHONY: up
 
 down:
+	docker compose -f docker-compose.yaml --profile chaos stop -t 5 chaos_monkey
+	@set -o pipefail; monitors=$$(docker compose -f docker-compose.yaml config --services | awk '/^monitor_[0-9]+$$/') || exit $$?; \
+		if [ -n "$$monitors" ]; then docker compose -f docker-compose.yaml stop -t 35 $$monitors; fi
 	docker compose -f docker-compose.yaml --profile chaos stop -t 5
 	docker compose -f docker-compose.yaml --profile chaos down
 .PHONY: down

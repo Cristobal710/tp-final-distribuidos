@@ -7,8 +7,10 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
-from tests.runtime_config import isolate_state, expected_consumers, expected_controls
+from tests.runtime_config import (isolate_state, isolate_restart_targets, stop_supervisors,
+                                  expected_consumers, expected_controls, monitor_dependencies)
 
 
 parser = argparse.ArgumentParser(description='Exercise Q2 with real HTTP downloads and a warm file cache.')
@@ -21,7 +23,7 @@ root = Path(__file__).resolve().parents[2]
 if not arguments.no_build and not (root / 'src/nodes/classifier/main.py').is_file():
     parser.error('Missing src/nodes/classifier/main.py; restore it before building, or use --no-build with existing images.')
 scripts = Path(__file__).resolve().parent
-run_id = datetime.now(timezone(timedelta(hours=-3))).strftime('%Y%m%d-%H%M%S')
+run_id = datetime.now(timezone(timedelta(hours=-3))).strftime('%Y%m%d-%H%M%S') + '-' + uuid4().hex[:8]
 output = root / '.artifacts/q2-live' / run_id
 output.mkdir(parents=True)
 cache = output / 'state' / 'q2_cache'
@@ -47,6 +49,7 @@ for name in names:
         service['environment'].update(MONITOR_ID=name.rsplit('_', 1)[1], MONITOR_AMOUNT='3',
                                       WATCHED_NODES=','.join(item for item in names if item != 'rabbitmq'
                                                             and not item.startswith('monitor_')))
+        service['depends_on'] = monitor_dependencies(service['environment'], rabbitmq=True)
     service.pop('container_name', None)
     service.pop('ports', None)
     service.pop('networks', None)
@@ -67,6 +70,7 @@ services['driver'] = {
     'user': f'{os.getuid()}:{os.getgid()}',
     'profiles': ['test'],
 }
+isolate_restart_targets(services, project)
 compose_path = output / 'compose.json'
 compose_path.write_text(json.dumps({'services': services}, indent=2))
 compose = ['docker', 'compose', '-p', project, '-f', str(compose_path)]
@@ -159,10 +163,11 @@ finally:
             (output / 'containers.log').write_text(logs.stdout)
         finally:
             try:
+                stop_supervisors(compose, services)
                 cleanup = subprocess.run(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '5'],
                                          timeout=180, check=False)
                 report['cleanup_completed'] = cleanup.returncode == 0
-            except subprocess.TimeoutExpired as error:
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
                 report['cleanup_completed'] = False
                 report['cleanup_error'] = str(error)
             report['passed'] = report['passed'] and report['cleanup_completed']

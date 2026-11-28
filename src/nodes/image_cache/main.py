@@ -1,4 +1,5 @@
 import argparse
+from contextlib import ExitStack
 import logging
 import math
 import os
@@ -50,68 +51,73 @@ def main(argv=None):
     watchdog_seconds = _positive_float('CACHE_WATCHDOG_SECONDS', str(max(60.0, idle * 2)))
     transfer_port = int(os.environ.get('IMAGE_TRANSFER_PORT', '9100'))
     publisher_idle = _positive_float('PUBLISHER_IDLE_SECONDS', '30')
-    declare_control_queues(host, controls, downloaders)
-    declare_q2_marker_routes(host, gateway_ids,
-                            exchange_name=os.environ.get('Q2_RESULT_MARKER_EXCHANGE', 'q2_result_markers'),
-                            results_prefix=os.environ.get('RESULTS_QUEUE_PREFIX', 'resultados'),
-                            cache_queue=request_queue)
-    elected = threading.Event()
-    heartbeat = HeartbeatServer(int(os.environ.get('HEARTBEAT_PORT', '9000')))
-    heartbeat.set_state(RECOVERING)
-    heartbeat.start()
-    transport = UdpTransport(int(os.environ.get('CACHE_ELECTION_PORT', '9001')))
-    election = Bully(cache_id, [f'image_cache_{index}' for index in range(amount)], transport,
-                     ping_interval=_positive_float('PING_INTERVAL_SECONDS', '1'),
-                     missed_pings=int(os.environ.get('MISSED_PINGS', '3')),
-                     election_timeout=_positive_float('ELECTION_TIMEOUT_SECONDS', '2'),
-                     on_elected=elected.set, on_demoted=elected.clear)
-    service = ImageCacheService(
-        storage,
-        lambda: MessageMiddlewareQueueRabbitMQ(host, request_queue, exclusive=True),
-        lambda replica: ReconnectingPublisher(
-            lambda: MessageMiddlewareQueueRabbitMQ(host, f'{controls}.{replica}'), publisher_idle),
-        lambda replica: (f'image_downloader_{replica}', transfer_port), elected,
-        downloader_amount=downloaders, gateway_ids=gateway_ids,
-        max_transfers=int(os.environ.get('CACHE_MAX_TRANSFERS', '2')),
-        max_pending=int(os.environ.get('CACHE_MAX_PENDING_COMMANDS', '64')),
-        idle_seconds=idle, on_ready=lambda ready: heartbeat.set_state(OK if ready else RECOVERING),
-    )
-    watchdog_stop = threading.Event()
+    with ExitStack() as cleanup:
+        elected = threading.Event()
+        heartbeat = HeartbeatServer(int(os.environ.get('HEARTBEAT_PORT', '9000')))
+        heartbeat.set_state(RECOVERING)
+        cleanup.callback(heartbeat.stop)
+        transport = UdpTransport(int(os.environ.get('CACHE_ELECTION_PORT', '9001')))
+        cleanup.callback(transport.close)
+        election = Bully(cache_id, [f'image_cache_{index}' for index in range(amount)], transport,
+                         ping_interval=_positive_float('PING_INTERVAL_SECONDS', '1'),
+                         missed_pings=int(os.environ.get('MISSED_PINGS', '3')),
+                         election_timeout=_positive_float('ELECTION_TIMEOUT_SECONDS', '2'),
+                         on_elected=elected.set, on_demoted=elected.clear)
+        service = ImageCacheService(
+            storage,
+            lambda: MessageMiddlewareQueueRabbitMQ(host, request_queue, exclusive=True),
+            lambda replica: ReconnectingPublisher(
+                lambda: MessageMiddlewareQueueRabbitMQ(host, f'{controls}.{replica}'), publisher_idle),
+            lambda replica: (f'image_downloader_{replica}', transfer_port), elected,
+            downloader_amount=downloaders, gateway_ids=gateway_ids,
+            max_transfers=int(os.environ.get('CACHE_MAX_TRANSFERS', '2')),
+            max_pending=int(os.environ.get('CACHE_MAX_PENDING_COMMANDS', '64')),
+            idle_seconds=idle, on_ready=lambda ready: heartbeat.set_state(OK if ready else RECOVERING),
+        )
+        watchdog_stop = threading.Event()
 
-    def watchdog():
-        while not watchdog_stop.wait(min(1.0, watchdog_seconds / 4)):
-            if not service.healthy(watchdog_seconds):
-                logging.critical('Cache state/transfer loop stopped making progress; exiting')
-                # Do not release the lock while a wedged file writer could still execute.
-                os._exit(1)
+        def watchdog():
+            while not watchdog_stop.wait(min(1.0, watchdog_seconds / 4)):
+                if not service.healthy(watchdog_seconds):
+                    logging.critical('Cache state/transfer loop stopped making progress; exiting')
+                    # Do not release the lock while a wedged file writer could still execute.
+                    os._exit(1)
 
-    def election_loop():
-        try:
-            election.run()
-        except Exception:
-            logging.exception('Cache election failed')
+        def election_loop():
+            try:
+                election.run()
+            except Exception:
+                logging.exception('Cache election failed')
+                service.stop()
+
+        election_thread = threading.Thread(target=election_loop, name='cache-election')
+        watchdog_thread = threading.Thread(target=watchdog, name='cache-watchdog', daemon=True)
+
+        def stop(signum=None, frame=None):
+            election.stop()
             service.stop()
 
-    election_thread = threading.Thread(target=election_loop, name='cache-election')
-    watchdog_thread = threading.Thread(target=watchdog, name='cache-watchdog', daemon=True)
+        def shutdown():
+            stop()
+            watchdog_stop.set()
+            for thread in (election_thread, watchdog_thread):
+                if thread.ident is not None:
+                    thread.join()
 
-    def stop(signum=None, frame=None):
-        election.stop()
-        service.stop()
-
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    election_thread.start()
-    watchdog_thread.start()
-    try:
+        cleanup.callback(shutdown)
+        # Configuration and local storage are valid. Remain responsive while the
+        # existing bounded RabbitMQ bootstrap waits; cleanup also covers its errors.
+        heartbeat.start()
+        declare_control_queues(host, controls, downloaders)
+        declare_q2_marker_routes(host, gateway_ids,
+                                exchange_name=os.environ.get('Q2_RESULT_MARKER_EXCHANGE', 'q2_result_markers'),
+                                results_prefix=os.environ.get('RESULTS_QUEUE_PREFIX', 'resultados'),
+                                cache_queue=request_queue)
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        election_thread.start()
+        watchdog_thread.start()
         service.run()
-    finally:
-        stop()
-        election_thread.join()
-        transport.close()
-        heartbeat.stop()
-        watchdog_stop.set()
-        watchdog_thread.join()
     return 0
 
 

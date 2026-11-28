@@ -141,18 +141,25 @@ def service(name, index, amounts, extra, counts):
 
 
 def monitor_service(index, counts, watched):
+    dependencies = ''.join(f"      {name}:\n        condition: service_started\n" for name in watched)
     return (f"  monitor_{index}:\n"
             f"    build:\n"
             f"      context: ./src\n"
             f"      dockerfile: monitor/Dockerfile\n"
             f"    container_name: monitor_{index}\n"
+            f"    stop_grace_period: 35s\n"
             f"    depends_on:\n"
             f"      rabbitmq:\n"
             f"        condition: service_healthy\n"
+            f"{dependencies}"
             f"    environment:\n"
             f"      MONITOR_ID: {index}\n"
             f"      MONITOR_AMOUNT: {counts['MONITOR_AMOUNT']}\n"
             f"      WATCHED_NODES: {','.join(watched)}\n"
+            f"      PING_INTERVAL_SECONDS: ${{MONITOR_PING_INTERVAL_SECONDS:-1}}\n"
+            f"      MISSED_PINGS: ${{MONITOR_MISSED_PINGS:-10}}\n"
+            f"      RESTART_GRACE_SECONDS: ${{MONITOR_RESTART_GRACE_SECONDS:-30}}\n"
+            f"      MAX_CONCURRENT_RESTARTS: ${{MONITOR_MAX_CONCURRENT_RESTARTS:-2}}\n"
             f"    volumes:\n"
             f"      - {DOCKER_SOCKET}:{DOCKER_SOCKET}\n\n")
 

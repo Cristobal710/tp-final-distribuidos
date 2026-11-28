@@ -26,8 +26,8 @@ el directorio. Cada archivo `<sha256(client_id)>.jsonl` tiene registros con este
 formato (el checksum mostrado es ilustrativo):
 
 ```json
-{"data":{"version":1,"sequence":0,"client_id":"c1","record":{"type":"INPUT_COMMITTED","input":["data","b0"],"gateway_id":0,"state":{"batch_id":"b0","sent":{"texto":[],"bio":[],"resultados":["b0:q1"]}},"outputs":[{"msg_id":"b0:q1","destination":"resultados.0","body":"{\"type\":5,\"client_id\":\"c1\",\"gateway_id\":0,\"query\":1,\"msg_id\":\"b0:q1\",\"rows\":[[\"url\",123]]}"}]}},"sha256":"<checksum>"}
-{"data":{"version":1,"sequence":1,"client_id":"c1","record":{"type":"OUTPUT_CONFIRMED","msg_id":"b0:q1","destination":"resultados.0"}},"sha256":"<checksum>"}
+{"data":{"sequence":0,"client_id":"c1","record":{"type":"INPUT_COMMITTED","input":["data","b0"],"gateway_id":0,"state":{"batch_id":"b0","sent":{"texto":[],"bio":[],"resultados":["b0:q1"]}},"outputs":[{"msg_id":"b0:q1","destination":"resultados.0","body":"{\"type\":5,\"client_id\":\"c1\",\"gateway_id\":0,\"query\":1,\"msg_id\":\"b0:q1\",\"rows\":[[\"url\",123]]}"}]}},"sha256":"<checksum>"}
+{"data":{"sequence":1,"client_id":"c1","record":{"type":"OUTPUT_CONFIRMED","msg_id":"b0:q1","destination":"resultados.0"}},"sha256":"<checksum>"}
 ```
 
 El delimitador es un salto de línea; JSON escapa los saltos dentro del contenido.

@@ -6,13 +6,15 @@ import re
 import subprocess
 import time
 import unittest
+from uuid import uuid4
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 from tests.full_suite.monitor import require_running, run_client
 
-from tests.runtime_config import isolate_state, expected_consumers as consumer_counts, expected_controls
+from tests.runtime_config import (isolate_state, isolate_restart_targets, stop_supervisors,
+                                  expected_consumers as consumer_counts, expected_controls)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -28,7 +30,8 @@ def execute(archive, artifacts, timeout=7200, target_bytes=2_000_000_000, images
     if not archive.is_file():
         raise FileNotFoundError(archive)
     artifacts.mkdir(parents=True, exist_ok=True)
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + '-' + uuid4().hex[:8]
+    project = f"tpfull{run_id.replace('-', '')}"
     run_dir = artifacts / "runs" / run_id
     run_dir.mkdir(parents=True)
     for name in ("actual", "expected"):
@@ -37,7 +40,7 @@ def execute(archive, artifacts, timeout=7200, target_bytes=2_000_000_000, images
     base = ["docker", "compose", "-f", str(ROOT / "docker-compose.yaml")]
     command(base + ["build"])
     config = json.loads(command(base + ["config", "--format", "json"], capture=True).stdout)
-    services = config["services"]
+    services = {name: service for name, service in config["services"].items() if not service.get('profiles')}
     image_names = {name: service.get("image", f"{config['name']}-{name}") for name, service in services.items()}
 
     def helper(module, arguments):
@@ -78,10 +81,11 @@ def execute(archive, artifacts, timeout=7200, target_bytes=2_000_000_000, images
     services["client_0"]["volumes"] = [f"{artifacts / 'dataset'}:/input:ro", f"{run_dir / 'actual'}:/output"]
     services["client_0"]["user"] = f"{os.getuid()}:{os.getgid()}"
     isolate_state(services, run_dir)
+    isolate_restart_targets(services, project)
     runtime = {"services": services, "networks": {"default": {}}}
     compose_path = run_dir / "compose.json"
     compose_path.write_text(json.dumps(runtime, indent=2))
-    compose = ["docker", "compose", "-p", f"tpfull{run_id.replace('-', '')}", "-f", str(compose_path)]
+    compose = ["docker", "compose", "-p", project, "-f", str(compose_path)]
     started = False
     try:
         started = True
@@ -171,6 +175,7 @@ def execute(archive, artifacts, timeout=7200, target_bytes=2_000_000_000, images
                                  capture=True, check=False, timeout=30).stdout
                 (run_dir / "queues.txt").write_text(queues)
             finally:
+                stop_supervisors(compose, services)
                 command(compose + ["down", "--volumes", "--remove-orphans", "--timeout", "15"], check=False, timeout=120)
 
 

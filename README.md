@@ -39,6 +39,25 @@ Los contenedores siguen conectandose a `rabbitmq:5672` dentro de la red de Docke
 
 La cantidad de instancias de cada nodo se elige en `nodes.env`. `docker-compose.yaml` se genera a partir de ese archivo, así que no hay que editarlo a mano. `make up`, `make run` y `make run-subsets` lo regeneran solos, y `make compose` lo regenera sin levantar nada. Al bajar una cantidad, las instancias que sobran se borran al levantar de nuevo. `IMAGE_CACHE_AMOUNT` configura las réplicas de caché (3 por defecto), independientemente de `IMAGE_DOWNLOADER_AMOUNT`. Bully elige un líder y los monitores vigilan ambos grupos. Sigue habiendo un solo gateway.
 
+### Supervisión y apagado
+
+Los siguientes valores del host o `.env` se aplican solamente a los monitores:
+
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `MONITOR_PING_INTERVAL_SECONDS` | `1` | Intervalo entre sondas UDP |
+| `MONITOR_MISSED_PINGS` | `10` | Intervalos sin respuesta antes de sospechar una caída |
+| `MONITOR_RESTART_GRACE_SECONDS` | `30` | Gracia inicial y después de observar la finalización de un reinicio |
+| `MONITOR_MAX_CONCURRENT_RESTARTS` | `2` | Solicitudes Docker activas por monitor, sin cola de espera |
+
+Compose inicia los monitores después de que todos sus trabajadores vigilados hayan arrancado (`service_started`), manteniendo la gracia de 30 segundos. Esto ordena el arranque de contenedores; no garantiza que la aplicación ya responda al heartbeat. Si Docker no puede arrancar un trabajador, Compose informa el error y no inicia los monitores dependientes. No hay dependencias entre monitores ni reinicios acoplados por Compose; los reinicios posteriores vía Docker mantienen la política del monitor.
+
+El monitor procesa respuestas pendientes antes de evaluar vencimientos. Si su propio bucle se demora más que el umbral de fallo, vuelve a sondear y espera una ventana completa antes de reiniciar trabajadores. Un PONG no acorta la gracia de recuperación. Un timeout de Docker significa resultado desconocido: se mantiene la gracia y se siguen enviando sondas antes de reconsiderar el reinicio. El límite es por monitor y por solicitudes del cliente; una operación aceptada por Docker puede continuar después del timeout. Los tiempos de elección de las cachés no cambian.
+
+`make down` detiene primero chaos monkey, luego los monitores (hasta 35 segundos para cerrar solicitudes Docker), y finalmente los trabajadores y RabbitMQ. Para aplicar estos cambios a una instalación existente, usar `make down` y luego `make up`; se conservan los volúmenes de estado.
+
+`python3 -m tests.run_monitor_check` ejecuta un smoke aislado con la cantidad configurada de trabajadores (sólo heartbeat) y monitores reales: arranque, pausa del monitor, caída de un trabajador y apagado ordenado. `python3 -m tests.run_q2_freeze_check` verifica recuperación de una caché detenida con SIGSTOP y conservación del estado. Ambos usan nombres, red y estado propios; `--no-build` reutiliza las imágenes existentes. La prueba del pipeline completo con dos clientes de 15 artículos es `make test-reduced`.
+
 ### Validación de resultados
 
 `make expected`: calcula las 5 consultas directamente sobre los mismos archivos y filas que manda el cliente, sin pasar por el sistema, y las escribe en `results/expected/` junto con sus hashes. En una corrida reducida también baja las imágenes de Q2 y guarda su sha256; con el dataset completo no, porque son más de 300 mil descargas. Usa el mismo `DATASET_ROWS_PER_PATTERN` que el cliente, definido una sola vez en `x-dataset` del compose. Por defecto es 0 (dataset completo) y se puede cambiar desde el host, por ejemplo con `export DATASET_ROWS_PER_PATTERN=20000` antes de `make expected` y `make run`. Para comparar contra lo recién calculado: `make hashes EXPECTED=/results/expected`. Sin ese `EXPECTED`, una corrida reducida se compara contra el dataset completo y da `DIFIERE`.

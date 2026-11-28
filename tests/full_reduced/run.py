@@ -8,6 +8,7 @@ import sys
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 
 root = Path(__file__).resolve().parents[2]
@@ -17,7 +18,8 @@ from compare import compare_query, read_rows
 from hashes import digest_of
 from tests.full_suite.monitor import require_running
 from tests.q2_images import validate_images
-from tests.runtime_config import isolate_state, expected_consumers as consumer_counts, expected_controls, mount_target
+from tests.runtime_config import (isolate_state, isolate_restart_targets, stop_supervisors,
+                                  expected_consumers as consumer_counts, expected_controls, mount_target)
 
 
 parser = argparse.ArgumentParser(description='Run all tests and Q1–Q5 for two 15-article clients.')
@@ -29,7 +31,7 @@ if arguments.timeout < 1:
     parser.error('--timeout must be positive')
 if not arguments.no_build and not (root / 'src/nodes/classifier/main.py').is_file():
     parser.error('Missing src/nodes/classifier/main.py; restore it before building, or use --no-build with existing images.')
-run_id = datetime.now(timezone(timedelta(hours=-3))).strftime('%Y%m%d-%H%M%S')
+run_id = datetime.now(timezone(timedelta(hours=-3))).strftime('%Y%m%d-%H%M%S') + '-' + uuid4().hex[:8]
 output = root / '.artifacts/full-reduced' / run_id
 output.mkdir(parents=True)
 cache = arguments.cache_dir.resolve() if arguments.cache_dir else output / 'cache'
@@ -60,6 +62,7 @@ for name, service in services.items():
         service['volumes'] = [volume for volume in service.get('volumes', [])
                               if mount_target(volume) != '/data/cache']
         service['volumes'].append(f'{cache}:/data/cache')
+isolate_restart_targets(services, project)
 compose_path = output / 'compose.json'
 compose_path.write_text(json.dumps({'services': services}, indent=2))
 compose = ['docker', 'compose', '-p', project, '-f', str(compose_path)]
@@ -214,10 +217,11 @@ finally:
             (output / 'containers.log').write_text(logs.stdout)
         finally:
             try:
+                stop_supervisors(compose, services)
                 cleanup = command(compose + ['down', '--volumes', '--remove-orphans', '--timeout', '5'],
                                   timeout=300, check=False, log='cleanup.log')
                 report['cleanup_completed'] = cleanup.returncode == 0
-            except subprocess.TimeoutExpired as error:
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
                 report['cleanup_completed'] = False
                 report['cleanup_error'] = str(error)
             report['passed'] = report['passed'] and report['cleanup_completed']

@@ -47,6 +47,21 @@ class UdpTransport:
         except OSError:
             return None
 
+    def receive_nowait(self):
+        """Poll one datagram without the normal minimum receive wait.
+
+        The election loop is this socket's only reader. Restore its timeout so
+        polling does not alter later regular receive/send behavior.
+        """
+        timeout = self._socket.gettimeout()
+        try:
+            self._socket.setblocking(False)
+            return self._socket.recvfrom(MAX_DATAGRAM_BYTES)
+        except OSError:
+            return None
+        finally:
+            self._socket.settimeout(timeout)
+
     def close(self):
         self._socket.close()
 

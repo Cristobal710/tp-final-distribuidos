@@ -93,6 +93,30 @@ class GenerateComposeTest(unittest.TestCase):
         for untouchable in ("gateway", "rabbitmq", "client_0", "expected", "chaos_monkey"):
             self.assertNotIn(untouchable, targets)
 
+    def test_monitors_wait_for_current_workers_without_peer_dependencies(self):
+        for amount in (1, 3):
+            with self.subTest(amount=amount):
+                compose = render(BASE | {"MONITOR_AMOUNT": amount, "CLASSIFIER_AMOUNT": amount})
+                for index in range(amount):
+                    block = compose.split(f"  monitor_{index}:\n", 1)[1].split("\n\n", 1)[0]
+                    watched = re.search(r"WATCHED_NODES: (.*)", block).group(1).split(',')
+                    dependencies = block.split('    depends_on:\n', 1)[1].split('    environment:\n', 1)[0]
+                    observed = dict(re.findall(r"      (\w+):\n        condition: (\w+)", dependencies))
+                    self.assertEqual(observed, {'rabbitmq': 'service_healthy',
+                                                **{name: 'service_started' for name in watched}})
+                    self.assertNotIn('restart:', dependencies)
+
+    def test_restart_settings_only_apply_to_monitors(self):
+        compose = render(BASE | {"MONITOR_AMOUNT": 3})
+        for name in services_of(compose):
+            block = compose.split(f"  {name}:\n", 1)[1].split("\n\n", 1)[0]
+            for setting, default in (("PING_INTERVAL_SECONDS", 1), ("MISSED_PINGS", 10),
+                                     ("RESTART_GRACE_SECONDS", 30), ("MAX_CONCURRENT_RESTARTS", 2)):
+                mapping = f"{setting}: ${{MONITOR_{setting}:-{default}}}"
+                self.assertEqual(mapping in block, name.startswith('monitor_'), name)
+            if name.startswith('monitor_'):
+                self.assertIn('stop_grace_period: 35s', block)
+
     def test_reads_the_counts_skipping_comments_and_blank_lines(self):
         text = "# cantidades\n\n" + "".join(f"{key}=4\n" for key in COUNT_KEYS)
         self.assertEqual(read_counts(self.write_counts(text)), {key: 4 for key in COUNT_KEYS})

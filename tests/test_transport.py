@@ -2,6 +2,7 @@ import socket
 import threading
 import time
 import unittest
+from unittest.mock import Mock
 
 from transport import UdpTransport
 
@@ -108,6 +109,23 @@ class UdpTransportTest(unittest.TestCase):
         time.sleep(0.05)
         transport.send("top20_0", b"PING c")
         self.assertEqual(self.received(), [b"PING c"])
+
+    def test_nonblocking_poll_restores_timeout_and_receives_queued_datagrams(self):
+        transport = self.transport(lambda name: '127.0.0.1')
+        transport._socket.settimeout(0.5)
+        original = transport._socket
+        wrapped = Mock(wraps=original)
+        transport._socket = wrapped
+        self.assertIsNone(transport.receive_nowait())
+        wrapped.setblocking.assert_called_once_with(False)
+        wrapped.settimeout.assert_called_once_with(0.5)
+        self.assertEqual(original.gettimeout(), 0.5)
+        for payload in (b'first', b'second'):
+            self.peer.sendto(payload, ('127.0.0.2', self.port))
+        self.assertEqual(transport.receive_nowait()[0], b'first')
+        self.assertEqual(transport.receive_nowait()[0], b'second')
+        self.assertIsNone(transport.receive_nowait())
+        self.assertEqual(original.gettimeout(), 0.5)
 
 
 if __name__ == "__main__":
