@@ -1,5 +1,7 @@
+import os
 import socket
 import unittest
+from unittest.mock import patch
 
 from common.heartbeat import OK, RECOVERING, HeartbeatServer, parse_pong, ping_message, pong_reply
 
@@ -12,6 +14,11 @@ class HeartbeatMessagesTest(unittest.TestCase):
     def test_malformed_pings_get_no_answer(self):
         for message in (b"", b"PING", b"PING a b", b"PONG a ok", b"HOLA a"):
             self.assertIsNone(pong_reply(message, OK))
+
+    def test_a_named_node_only_answers_pings_addressed_to_it(self):
+        self.assertEqual(pong_reply(ping_message("top20_0:7"), OK, "top20_0"), b"PONG top20_0:7 ok")
+        for token in ("word_counter_3:7", "top20_01:7", "top20_0", "top20:7"):
+            self.assertIsNone(pong_reply(ping_message(token), OK, "top20_0"))
 
     def test_parses_a_pong(self):
         self.assertEqual(parse_pong(b"PONG classifier_2:3 recuperando"), ("classifier_2:3", RECOVERING))
@@ -37,6 +44,16 @@ class HeartbeatServerTest(unittest.TestCase):
     def test_answers_each_ping(self):
         self.assertEqual(self.ask(ping_message("n:1")), b"PONG n:1 ok")
         self.assertEqual(self.ask(ping_message("n:2")), b"PONG n:2 ok")
+
+    def test_a_node_that_took_the_address_of_a_dead_one_does_not_answer_for_it(self):
+        self.server.stop()
+        with patch.dict(os.environ, {"HEARTBEAT_NAME": "text_processor_4"}):
+            self.server = HeartbeatServer(0, "127.0.0.1").start()
+        self.client.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            self.ask(ping_message("word_counter_3:9"))
+        self.client.settimeout(2)
+        self.assertEqual(self.ask(ping_message("text_processor_4:10")), b"PONG text_processor_4:10 ok")
 
     def test_answers_with_the_current_state(self):
         self.server.set_state(RECOVERING)

@@ -77,7 +77,7 @@ class Bully:
             return
         kind = parts[0]
         if kind == PING:
-            reply = pong_reply(message, OK)
+            reply = pong_reply(message, OK, self._monitors[self._id])
             if reply is not None:
                 self._transport.reply(address, reply)
             return

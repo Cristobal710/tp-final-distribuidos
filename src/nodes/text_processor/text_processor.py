@@ -19,7 +19,7 @@ class ProcessedText(NamedTuple):
 
 # Procesa los textos de los clientes con un hilo de datos y coordina los EOF de los clasificadores con los demas
 # Text processor en un hilo de control. Cada consulta que lo usa aporta una salida con estos metodos:
-#   send_batch(client_id, gateway_id, texts) -> {cola: mensajes mandados}
+#   send_batch(client_id, gateway_id, texts, msg_id) -> {cola: mensajes mandados}
 #   send_eofs(client_id, sent, encode) -> manda encode(cantidad, query=None) a cada cola
 #   close()
 class TextProcessor:
@@ -96,7 +96,7 @@ class TextProcessor:
             ack()
             return
         if msg_type == internal.MsgType.TEXTS:
-            self._process_texts(value["client_id"], value["gateway_id"], value["texts"])
+            self._process_texts(value["client_id"], value["gateway_id"], value["texts"], value.get("msg_id"))
         elif msg_type in (internal.MsgType.EOF, internal.MsgType.LATE_EOF):
             self._control_output.send(message)
             logging.info(f"Cliente {value['client_id']}: {msg_type.name} de {value['origin']} reenviado a los Text processor")
@@ -105,14 +105,14 @@ class TextProcessor:
         ack()
 
     # Saca las palabras de un batch, se las da a cada salida y lo cuenta, o manda un LATE_EOF si el cliente ya habia terminado.
-    def _process_texts(self, client_id, gateway_id, texts):
+    def _process_texts(self, client_id, gateway_id, texts, msg_id=None):
         processed_texts = [
             ProcessedText(text.url, text.until_2020, text.language, extract_words(text.abstract, self._stop_words))
             for text in texts
         ]
         sent = {}
         for output in self._outputs:
-            for destination, count in output.send_batch(client_id, gateway_id, processed_texts).items():
+            for destination, count in output.send_batch(client_id, gateway_id, processed_texts, msg_id).items():
                 sent[destination] = sent.get(destination, 0) + count
         logging.info(f"Cliente {client_id}: {len(texts)} textos procesados")
         if client_id in self._finished:

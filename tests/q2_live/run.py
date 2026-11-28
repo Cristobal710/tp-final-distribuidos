@@ -40,10 +40,11 @@ for name in names:
     group = name.rsplit('_', 1)[0]
     service = copy.deepcopy(base['services'].get(name, base['services'].get(group + '_0')))
     if group in ('classifier', 'filter_biography', 'image_downloader'):
+        service['environment']['HEARTBEAT_NAME'] = name
         service['environment'][group.upper() + '_ID'] = name.rsplit('_', 1)[1]
         service['environment'][group.upper() + '_AMOUNT'] = '2'
     if group == 'image_cache':
-        service['environment'].update(IMAGE_CACHE_ID=name.rsplit('_', 1)[1], IMAGE_CACHE_AMOUNT='3',
+        service['environment'].update(HEARTBEAT_NAME=name, IMAGE_CACHE_ID=name.rsplit('_', 1)[1], IMAGE_CACHE_AMOUNT='3',
                                       IMAGE_DOWNLOADER_AMOUNT='2')
     if group == 'monitor':
         service['environment'].update(MONITOR_ID=name.rsplit('_', 1)[1], MONITOR_AMOUNT='3',

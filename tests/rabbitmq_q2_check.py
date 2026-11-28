@@ -180,7 +180,8 @@ class Scenario:
                     IMAGE_CACHE_ID=node.rsplit('_', 1)[-1] if node.startswith('image_cache_') else '0',
                     IMAGE_CACHE_AMOUNT='2', IMAGE_DOWNLOADER_ID='0', IMAGE_DOWNLOADER_AMOUNT='1',
                     DATA_DIR=str(self.directory / 'downloader'), GATEWAY_IDS='0',
-                    HEARTBEAT_PORT=str(self.heartbeat_port), CACHE_ELECTION_PORT=str(self.election_port),
+                    HEARTBEAT_NAME=node, HEARTBEAT_PORT=str(self.heartbeat_port),
+                    CACHE_ELECTION_PORT=str(self.election_port),
                     IMAGE_TRANSFER_PORT=str(self.transfer_port), IMAGE_TRANSFER_IDLE_SECONDS='5',
                     CACHE_RPC_TIMEOUT_SECONDS='1', PING_INTERVAL_SECONDS='0.1',
                     MISSED_PINGS='3', ELECTION_TIMEOUT_SECONDS='0.2',
@@ -211,9 +212,9 @@ class Scenario:
         address = '127.0.0.' + str(2 + int(node.rsplit('_', 1)[1]))
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.settimeout(0.05)
-            probe.sendto(b'PING recovery-check', (address, self.heartbeat_port))
+            probe.sendto(f'PING {node}:recovery-check'.encode(), (address, self.heartbeat_port))
             try:
-                return probe.recvfrom(1024)[0] == b'PONG recovery-check ok'
+                return probe.recvfrom(1024)[0] == f'PONG {node}:recovery-check ok'.encode()
             except socket.timeout:
                 return False
 

@@ -57,11 +57,11 @@ def main():
     def leader_ready():
         code = (
             "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(.2); "
-            "s.sendto(b'PING freeze',('image_cache_1',9000)); "
+            f"s.sendto(b'PING {caches[1]}:freeze',('image_cache_1',9000)); "
             "print(s.recvfrom(1024)[0].decode())"
         )
         try:
-            return run_python(caches[0], code) == 'PONG freeze ok'
+            return run_python(caches[0], code) == f'PONG {caches[1]}:freeze ok'
         except RuntimeError:
             return False
 
@@ -114,6 +114,7 @@ c.close()
         for index, name in enumerate(caches):
             command('docker', 'run', '-d', '--name', name, '--network', prefix,
                     '--network-alias', f'image_cache_{index}', '-v', volume + ':/data/cache',
+                    '-e', f'HEARTBEAT_NAME={name}',
                     '-e', f'IMAGE_CACHE_ID={index}', '-e', 'IMAGE_CACHE_AMOUNT=2',
                     '-e', 'IMAGE_DOWNLOADER_AMOUNT=1', args.cache_image)
         wait_for(leader_ready)

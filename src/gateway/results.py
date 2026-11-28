@@ -312,7 +312,7 @@ class Results:
             return
         if kind == internal.MsgType.RESULTS and self._already_delivered(session, query, value):
             return
-        if query in session.finished_queries and (query != 1 or kind == internal.MsgType.RESULTS):
+        if query in session.finished_queries and kind == internal.MsgType.RESULTS:
             raise external.ProtocolError(f"Q{query} recibio datos despues de terminar")
         tracker = session.trackers[query]
         if kind == internal.MsgType.RESULTS:
@@ -329,7 +329,7 @@ class Results:
         else:
             tracker.add_late_eof(value)
         if query in session.finished_queries and not tracker.is_complete(session.client_id):
-            raise external.ProtocolError("Un EOF tardio cambio una Q1 ya terminada")
+            raise external.ProtocolError(f"Un EOF tardio cambio una Q{query} ya terminada")
         self._finish_query(session, query)
 
     def _handle_q2(self, session, kind, value):

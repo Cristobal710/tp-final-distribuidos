@@ -10,7 +10,7 @@ from restarter import DockerRestarter
 from tests import monitor_runtime
 from tests.monitor_runtime import RestartTargets
 from tests.runtime_config import isolate_restart_targets, monitor_dependencies, stop_supervisors
-from tests.run_monitor_check import admissions, fixture as heartbeat_fixture, started_changes, wait_for_restart
+from tests.run_monitor_check import WORKER, admissions, fixture as heartbeat_fixture, started_changes, wait_for_restart
 
 
 def fixture():
@@ -192,12 +192,29 @@ class MonitorSmokeChecks(unittest.TestCase):
         self.assertEqual(len(services), 51)
         for name in workers:
             self.assertNotIn('volumes', services[name])
+            self.assertEqual(services[name]['environment']['HEARTBEAT_NAME'], name)
         for name in monitors:
             mapping = json.loads(services[name]['environment']['TEST_RESTART_TARGETS'])
             self.assertEqual(len(mapping), 50)
             self.assertTrue(all(actual == services[logical]['container_name'] for logical, actual in mapping.items()))
             self.assertEqual(services[name]['depends_on'],
                              {worker: {'condition': 'service_started'} for worker in workers})
+
+    def test_worker_trace_preserves_named_heartbeat_filtering(self):
+        from common.heartbeat import heartbeat_server
+
+        namespace = {}
+        with patch.object(heartbeat_server, 'pong_reply', heartbeat_server.pong_reply), \
+                patch('common.heartbeat.HeartbeatServer'), patch('signal.signal'), \
+                patch('threading.Event'), patch('builtins.print') as output:
+            exec(WORKER, namespace)
+            output.reset_mock()
+            reply = namespace['traced_reply']
+            self.assertIsNone(reply(b'PING worker_1:1', 'ok', 'worker_0'))
+            output.assert_not_called()
+            self.assertEqual(reply(b'PING worker_0:1', 'ok', 'worker_0'), b'PONG worker_0:1 ok')
+            self.assertEqual(reply(b'PING worker_0:2', 'ok', 'worker_0'), b'PONG worker_0:2 ok')
+            output.assert_called_once()
 
     def test_narrow_monitor_dependencies_follow_reduced_membership_and_keep_broker_health(self):
         environment = {'WATCHED_NODES': 'classifier_0, image_cache_0', 'MONITOR_AMOUNT': '3'}

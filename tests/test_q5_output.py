@@ -44,6 +44,20 @@ class Q5OutputTest(unittest.TestCase):
         self.assertEqual(self.output.send_batch("c1", 0, []), {})
         self.assertTrue(all(not queue.messages for queue in self.averages + self.comparators))
 
+    def test_outputs_carry_ids_derived_from_the_input_and_candidates_go_by_hash(self):
+        self.output._max_rows = 1
+        sent = self.output.send_batch("c1", 0, [text("old", True, ["a"])] +
+                                      [text(str(i), False, ["word"]) for i in range(4)], "b7:t")
+        shard = partition.shard_of("c1", 2)
+        self.assertEqual(self.averages[shard].decoded()[0]["msg_id"], "b7:t:a")
+        for part in range(4):
+            target = partition.shard_of(f"b7:t:c{part}", 3)
+            self.assertIn(f"b7:t:c{part}", [v["msg_id"] for v in self.comparators[target].decoded()])
+        again = Q5Output("promedio", [OutputQueue(), OutputQueue()], "comparacion",
+                         [OutputQueue(), OutputQueue(), OutputQueue()], 1, 1000)
+        self.assertEqual(again.send_batch("c1", 0, [text("old", True, ["a"])] +
+                                          [text(str(i), False, ["word"]) for i in range(4)], "b7:t"), sent)
+
     def test_candidate_batches_are_distributed_round_robin(self):
         self.output._max_rows = 1
         sent = self.output.send_batch("c1", 0, [text(str(i), False, ["word"]) for i in range(7)])

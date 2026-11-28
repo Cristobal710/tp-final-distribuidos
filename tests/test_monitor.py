@@ -246,6 +246,11 @@ class MonitorTest(unittest.TestCase):
         monitor.handle(b"PING monitor_1:5", ("10.0.0.2", 9000))
         self.assertEqual(self.transport.replies, [(("10.0.0.2", 9000), "PONG monitor_1:5 ok")])
 
+    def test_does_not_answer_pings_addressed_to_another_monitor(self):
+        monitor = self.monitor(1)
+        monitor.handle(b"PING monitor_2:5", ("10.0.0.2", 9000))
+        self.assertEqual(self.transport.replies, [])
+
     def test_ignores_messages_from_itself_unknown_monitors_or_malformed(self):
         monitor = self.monitor(1)
         for message in (b"COORDINATOR 1", b"COORDINATOR 7", b"COORDINATOR x", b"ELECTION", b"", b"OTRO 0"):

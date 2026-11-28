@@ -1,10 +1,23 @@
 from collections import deque
 import socket
 import unittest
+from unittest.mock import Mock
 
 from common.election import Bully, FOLLOWER, LEADER
 from common.election.bully import MAX_RECEIVE_BATCH
 from common.election.transport import UdpTransport
+
+
+class BullyHeartbeatTest(unittest.TestCase):
+    def test_cache_peer_does_not_answer_for_a_reused_address(self):
+        transport = Mock()
+        election = Bully(1, ['image_cache_0', 'image_cache_1'], transport)
+        address = ('127.0.0.1', 9001)
+
+        election.handle(b'PING image_cache_0:7', address)
+        transport.reply.assert_not_called()
+        election.handle(b'PING image_cache_1:8', address)
+        transport.reply.assert_called_once_with(address, b'PONG image_cache_1:8 ok')
 
 
 class BullyGroupTest(unittest.TestCase):

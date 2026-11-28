@@ -23,9 +23,9 @@ import signal, threading, time
 from common.heartbeat import HeartbeatServer, heartbeat_server
 original_pong_reply = heartbeat_server.pong_reply
 seen_ping = False
-def traced_reply(message, state):
+def traced_reply(message, state, name=None):
     global seen_ping
-    reply = original_pong_reply(message, state)
+    reply = original_pong_reply(message, state, name)
     if reply is not None and not seen_ping:
         seen_ping = True
         print(f'test_heartbeat first_ping time={time.time():.6f}', flush=True)
@@ -60,7 +60,8 @@ def fixture(config, project, image):
     workers = [name.strip() for name in workers if name.strip()]
     if not workers or not set(workers) <= configured.keys():
         raise ValueError('The generated configuration has invalid monitored workers')
-    services = {name: {'image': image, 'entrypoint': ['python3', '-c', WORKER]} for name in workers}
+    services = {name: {'image': image, 'entrypoint': ['python3', '-c', WORKER],
+                       'environment': {'HEARTBEAT_NAME': name}} for name in workers}
     for name in monitors:
         environment = dict(configured[name]['environment'])
         environment.update(PING_INTERVAL_SECONDS='1', MISSED_PINGS='10', RESTART_GRACE_SECONDS='30',

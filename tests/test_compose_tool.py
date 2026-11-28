@@ -65,7 +65,19 @@ class GenerateComposeTest(unittest.TestCase):
         compose = render(BASE | {"CLASSIFIER_AMOUNT": 3})
         for replica in range(3):
             self.assertIn(f"./.state/classifier_{replica}:/data", compose)
-        self.assertEqual(compose.count("      DATA_DIR: /data"), 7)
+        self.assertEqual(compose.count("      DATA_DIR: /data"), 3 + 2 + 2 + 2 + 2)
+
+    def test_every_node_knows_its_own_name_for_the_heartbeat(self):
+        compose = render(BASE)
+        names = re.findall(r"^    container_name: (.+)$", compose, re.MULTILINE)
+        nodes = [name for name in names if not name.startswith(("rabbitmq", "gateway", "monitor_", "client_",
+                                                                 "chaos_monkey"))]
+        self.assertEqual(re.findall(r"^      HEARTBEAT_NAME: (.+)$", compose, re.MULTILINE), nodes)
+
+    def test_q5_nodes_keep_their_journal_in_their_own_directory(self):
+        compose = render(BASE | {"AVERAGE_AMOUNT": 3, "COMPARATOR_AMOUNT": 2})
+        for name in ("average_0", "average_1", "average_2", "comparator_0", "comparator_1"):
+            self.assertIn(f"./.state/{name}:/data", compose)
 
     def test_monitors_watch_every_node_and_can_restart_them(self):
         compose = render(BASE | {"MONITOR_AMOUNT": 3, "TOP20_AMOUNT": 2})

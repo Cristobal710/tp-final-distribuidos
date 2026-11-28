@@ -121,10 +121,11 @@ def read_counts(path):
 
 
 def service(name, index, amounts, extra, counts):
-    if name in ("classifier", "filter_biography", "image_downloader"):
-        extra += ("      DATA_DIR: /data\n"
-                  "      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}\n"
-                  "    volumes:\n"
+    if name in ("classifier", "filter_biography", "image_downloader", "average", "comparator"):
+        extra += "      DATA_DIR: /data\n"
+        if name in ("classifier", "filter_biography", "image_downloader"):
+            extra += "      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}\n"
+        extra += ("    volumes:\n"
                   f"      - ./.state/{name}_{index}:/data\n")
     variables = "".join(f"      {amount}: {counts[amount]}\n" for amount in amounts)
     return (f"  {name}_{index}:\n"
@@ -137,6 +138,7 @@ def service(name, index, amounts, extra, counts):
             f"        condition: service_healthy\n"
             f"    environment:\n"
             f"      {name.upper()}_ID: {index}\n"
+            f"      HEARTBEAT_NAME: {name}_{index}\n"
             f"{variables}{extra}\n")
 
 
