@@ -8,7 +8,7 @@ from common.publisher.output_queue import OutputQueue
 
 STOP_POLL_SECONDS = 1
 INLINE_BODY_LIMIT = 16 * 1024
-EOF_FIELDS = ("client_id", "gateway_id", "origin", "processed", "total", "sent")
+EOF_FIELDS = ("client_id", "gateway_id", "origin", "processed", "total", "sent", "msg_id", "processed_ids", "sent_ids")
 INPUT_COMMITTED = "INPUT_COMMITTED"
 CLIENT_CLOSED = "CLIENT_CLOSED"
 OUTPUT_CONFIRMED = "OUTPUT_CONFIRMED"
@@ -164,10 +164,15 @@ class Stage:
         state = self._clients.get(client_id)
         if state and state.gateway_id != gateway_id:
             raise ValueError("Cambio el gateway del cliente")
+        if hasattr(self._upstream, "validate_control"):
+            if kind == self._data_type:
+                self._upstream.validate_message(value["msg_id"])
+            else:
+                self._upstream.validate_control(value, kind == internal.MsgType.EOF)
         if kind == self._data_type:
             delta = {"data": self._prepare_data(client_id, value)}
         elif kind == internal.MsgType.EOF:
-            delta = {"eof": {field: value[field] for field in EOF_FIELDS}}
+            delta = {"eof": {field: value[field] for field in EOF_FIELDS if field in value}}
         else:
             delta = {"late_eof": {field: value[field] for field in EOF_FIELDS if field in value}}
         return {"type": INPUT_COMMITTED, "input": ["data", value["msg_id"]], "gateway_id": gateway_id,
@@ -182,7 +187,7 @@ class Stage:
             delta = record["state"]
             if "data" in delta:
                 self._apply_data(client_id, delta["data"])
-                self._upstream.add_message(client_id)
+                self._upstream.add_message(client_id, record["input"][1])
             elif "eof" in delta:
                 self._upstream.add_eof(delta["eof"])
             elif "late_eof" in delta:

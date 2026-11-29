@@ -6,9 +6,10 @@ import sys
 from nltk.corpus import stopwords
 
 from common.heartbeat import HeartbeatServer
+from common.heartbeat.heartbeat_server import OK, RECOVERING
 from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ, declare_control_queues
-from common.middleware.middleware_rabbitmq import PREFETCH_COUNT
 from common.publisher import ReconnectingPublisher
+from common.storage import JsonlRecoveryLog
 from text_processor import TextProcessor
 from words_output import WordsOutput
 from q5_output import Q5Output
@@ -34,31 +35,27 @@ def load_stop_words():
     return set(stopwords.words("english")) | set(stopwords.words("french"))
 
 
-# Cierra cada conexion aunque falle alguna.
-def close_all(connections):
-    for connection in connections:
-        try:
-            connection.close()
-        except Exception as e:
-            logging.error(f"Error cerrando una conexión: {e}")
-
-
 # Levanta el Text processor con sus colas, el control y las salidas de Q3, Q4 y Q5.
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("pika").setLevel(logging.WARNING)
-    HeartbeatServer(int(os.environ["HEARTBEAT_PORT"])).start()
+    if not 0 <= TEXT_PROCESSOR_ID < TEXT_PROCESSOR_AMOUNT:
+        raise ValueError("Identidad del procesador fuera del grupo")
+    heartbeat = HeartbeatServer(int(os.environ["HEARTBEAT_PORT"]))
+    heartbeat.set_state(RECOVERING)
+    heartbeat.start()
     declare_control_queues(RABBITMQ_HOST, CONTROL_EXCHANGE, TEXT_PROCESSOR_AMOUNT)
-    text_queue = MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, TEXT_QUEUE)
-    control_input = MessageMiddlewareExchangeRabbitMQ(
+    open_text_queue = lambda: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, TEXT_QUEUE)
+    open_control_input = lambda: MessageMiddlewareExchangeRabbitMQ(
         RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{TEXT_PROCESSOR_ID}"],
         queue_name=f"{CONTROL_EXCHANGE}.{TEXT_PROCESSOR_ID}",
     )
-    control_output = ReconnectingPublisher(
-        lambda: MessageMiddlewareExchangeRabbitMQ(
-            RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{i}" for i in range(TEXT_PROCESSOR_AMOUNT)]
-        )
-    )
+    control_outputs = {
+        f"{CONTROL_EXCHANGE}.{i}": ReconnectingPublisher(
+            lambda i=i: MessageMiddlewareExchangeRabbitMQ(
+                RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{i}"])
+        ) for i in range(TEXT_PROCESSOR_AMOUNT)
+    }
     shard_queues = [
         ReconnectingPublisher(
             lambda shard=shard: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, f"{WORDS_QUEUE_PREFIX}.{shard}"))
@@ -80,15 +77,17 @@ def main():
         MAX_BATCH_ROWS, MAX_BATCH_BYTES,
     )
     processor = TextProcessor(
-        TEXT_PROCESSOR_ID, text_queue, control_input, control_output, [words_output, q5_output],
-        CLASSIFIER_AMOUNT, load_stop_words(), PREFETCH_COUNT,
+        TEXT_PROCESSOR_ID, open_text_queue, open_control_input, control_outputs, [words_output, q5_output],
+        CLASSIFIER_AMOUNT, load_stop_words(), JsonlRecoveryLog(os.environ["DATA_DIR"]),
+        max_pending_bytes=int(os.environ["OUTBOX_MAX_PENDING_BYTES"]),
+        recovered=lambda: heartbeat.set_state(OK),
     )
     signal.signal(signal.SIGTERM, lambda signum, frame: processor.stop())
     try:
         processor.run()
     finally:
         processor.close()
-        close_all([control_output, control_input, text_queue])
+        heartbeat.stop()
     return 0
 
 

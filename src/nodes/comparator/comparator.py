@@ -3,7 +3,7 @@ import threading
 from dataclasses import dataclass, field
 
 from common.batching import chunk_rows
-from common.eof import UpstreamTracker
+from common.eof.id_tracker import IdTracker
 from common.protocol import external, internal
 from common.publisher.output_queue import OutputQueue
 
@@ -40,7 +40,7 @@ class Comparator:
         self._max_bytes = max_bytes
         self._log = recovery_log
         self._recovered = recovered
-        self._upstream = UpstreamTracker(text_processor_amount, check_total=True, check_received=True)
+        self._upstream = IdTracker({f"text_processor_{i}" for i in range(text_processor_amount)}, source="text_processor")
         self._outbox = OutputQueue(recovery_log)
         self._clients = {}
         self._finished = set()
@@ -50,7 +50,7 @@ class Comparator:
         self._average_thread = threading.Thread(target=self._consume_averages)
 
     def recover(self):
-        self._upstream = UpstreamTracker(self._text_processor_amount, check_total=True, check_received=True)
+        self._upstream = IdTracker({f"text_processor_{i}" for i in range(self._text_processor_amount)}, source="text_processor")
         self._outbox = OutputQueue(self._log)
         self._clients.clear()
         self._finished.clear()
@@ -136,17 +136,20 @@ class Comparator:
         gateway_id = value["gateway_id"]
         if msg_type == internal.MsgType.CANDIDATES:
             msg_id = value.get("msg_id")
-            if msg_id is not None and state is not None and msg_id in state.seen:
+            self._upstream.validate_message(msg_id)
+            if state is not None and msg_id in state.seen:
                 return None
-            key = msg_id if msg_id is not None else f"{self._origin}:n{self._upstream.received(client_id)}"
+            key = msg_id
             rows = [list(candidate) for candidate in value["candidates"]]
-            record = dict(type="CANDIDATES", input=key, real_id=msg_id is not None, gateway_id=gateway_id,
+            record = dict(type="CANDIDATES", input=key, real_id=True, gateway_id=gateway_id,
                           rows=rows, matched=False, outputs=[])
             if state is not None and state.baseline is not None:
                 record.update(rows=[], matched=True, outputs=self._matches(client_id, gateway_id, key, rows,
                                                                            state.baseline))
             return record
-        upstream = dict(origin=value["origin"], processed=value["processed"], sent=value["sent"])
+        if not self._upstream.validate_control(value, msg_type == internal.MsgType.EOF):
+            return None
+        upstream = {key: value[key] for key in ("gateway_id", "origin", "processed", "sent", "msg_id", "processed_ids", "sent_ids")}
         if msg_type == internal.MsgType.EOF:
             upstream["total"] = value["total"]
         return dict(type=msg_type.name, gateway_id=gateway_id, upstream=upstream, outputs=[])
@@ -249,7 +252,7 @@ class Comparator:
                 state.sent += len(record["outputs"])
             else:
                 state.pending[record["input"]] = record["rows"]
-            self._upstream.add_message(client_id)
+            self._upstream.add_message(client_id, record["input"])
         elif kind == "AVERAGE":
             state.baseline = internal.FinalAverage(*record["baseline"])
         elif kind == "MATCHED":

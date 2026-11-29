@@ -11,6 +11,7 @@ from tests.q2_fakes import ConsumerQueue, OutputQueue, noop
 class AverageTest(unittest.TestCase):
 
     def setUp(self):
+        self.data_numbers = {}
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.outputs = [OutputQueue(), OutputQueue()]
@@ -28,12 +29,21 @@ class AverageTest(unittest.TestCase):
         self.worker = self.start([OutputQueue(), OutputQueue()])
 
     def stats(self, words, articles, client="c1", gateway=3, msg_id=None):
+        if msg_id is None:
+            index = self.data_numbers.get(client, 0)
+            self.data_numbers[client] = index + 1
+            msg_id = f"b{index}:t:a"
         self.input.deliver(self.worker, internal.encode_partial_average(
             client, gateway, internal.PartialAverage(words, articles), msg_id,
         ))
 
     def eof(self, origin, processed=1, total=2, sent=1, client="c1", gateway=3):
-        self.input.deliver(self.worker, internal.encode_eof(client, gateway, origin, processed, total, sent))
+        start = 0 if origin == "text_processor_0" else total - processed
+        processed_ids = [f"b{i}:t" for i in range(start, start + processed)]
+        sent_ids = [f"b{i}:t:a" for i in range(start, start + sent)]
+        self.input.deliver(self.worker, internal.encode_eof(
+            client, gateway, origin, processed, total, sent, msg_id=f"{origin}:eof:a",
+            processed_ids=processed_ids, sent_ids=sent_ids))
 
     def finals(self, output=0):
         return [value["average"] for value in self.outputs[output].decoded(internal.MsgType.FINAL_AVERAGE)]
@@ -64,7 +74,8 @@ class AverageTest(unittest.TestCase):
         self.eof("text_processor_0", processed=0, total=1, sent=0)
         self.eof("text_processor_1", processed=0, total=1, sent=0)
         self.assertEqual(self.outputs[0].messages, [])
-        self.input.deliver(self.worker, internal.encode_late_eof("c1", 3, "text_processor_0", 1, 1))
+        self.input.deliver(self.worker, internal.encode_late_eof("c1", 3, "text_processor_0", 1, 1,
+                msg_id="text_processor_0:late:b0:t:a", processed_ids=["b0:t"], sent_ids=["b0:t:a"]))
         self.assertEqual(self.finals(), [internal.FinalAverage(5, 2)])
 
     def test_no_historical_articles_still_broadcasts_empty_baseline(self):
@@ -107,12 +118,12 @@ class AverageTest(unittest.TestCase):
 
     def test_totals_and_seen_ids_survive_a_restart(self):
         self.stats(10, 1, msg_id="b0:t:a")
-        self.eof("text_processor_0", 1, 2, 2)
+        self.eof("text_processor_0", 2, 2, 2)
         self.restart()
         self.stats(10, 1, msg_id="b0:t:a")
         self.stats(4, 1, msg_id="b1:t:a")
         self.assertEqual(self.finals(), [])
-        self.eof("text_processor_1", 1, 2, 0)
+        self.eof("text_processor_1", 0, 2, 0)
         self.assertEqual(self.finals(), [internal.FinalAverage(14, 2)])
 
     def test_crash_after_commit_before_ack_does_not_count_the_redelivery(self):

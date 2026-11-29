@@ -125,6 +125,10 @@ test-publisher:
 	python3 -m tests.run_publisher_check
 .PHONY: test-publisher
 
+test-text-recovery:
+	python3 -m tests.run_text_processor_check $(TEXT_RECOVERY_ARGS)
+.PHONY: test-text-recovery
+
 test-q2-recovery:
 	python3 -m tests.run_q2_recovery_check
 .PHONY: test-q2-recovery

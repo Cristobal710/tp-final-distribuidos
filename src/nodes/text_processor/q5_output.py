@@ -22,7 +22,19 @@ class Q5Output:
         self._max_bytes = max_bytes
         self._next_comparator = 0
 
+    def prepare_batch(self, client_id, gateway_id, texts, msg_id):
+        if not msg_id:
+            raise ValueError("La salida de Q5 requiere msg_id")
+        return self._prepare_batch(client_id, gateway_id, texts, msg_id)
+
     def send_batch(self, client_id, gateway_id, texts, msg_id=None):
+        sent = {}
+        for output in self._prepare_batch(client_id, gateway_id, texts, msg_id):
+            self.publisher(output["destination"]).send(output["body"].encode("utf-8"))
+            sent[output["destination"]] = sent.get(output["destination"], 0) + 1
+        return sent
+
+    def _prepare_batch(self, client_id, gateway_id, texts, msg_id):
         total_words, article_count = 0, 0
         candidates = []
         for text in texts:
@@ -32,7 +44,7 @@ class Q5Output:
                 article_count += 1
             elif text.until_2020 is False:
                 candidates.append(articles.encode_row(internal.CandidateArticle(text.url, count)))
-        sent = {}
+        outputs = []
         if article_count:
             shard = partition.shard_of(client_id, len(self._averages))
             message = internal.encode_partial_average(
@@ -41,14 +53,13 @@ class Q5Output:
             )
             if len(message) > self._max_bytes:
                 raise ValueError("El mensaje de estadisticas de Q5 supera MAX_BATCH_BYTES")
-            self._averages[shard].send(message)
-            sent[self._average_names[shard]] = 1
+            outputs.append(self._output(self._average_names[shard], message))
         parts = []
         for rows in chunk_rows(candidates, self._max_rows, self._max_bytes):
-            self._send_candidates(client_id, gateway_id, rows, sent, msg_id, parts)
-        return sent
+            self._prepare_candidates(client_id, gateway_id, rows, outputs, msg_id, parts)
+        return outputs
 
-    def _send_candidates(self, client_id, gateway_id, rows, sent, msg_id, parts):
+    def _prepare_candidates(self, client_id, gateway_id, rows, outputs, msg_id, parts):
         candidates_id = None if msg_id is None else f"{msg_id}:c{len(parts)}"
         extra = {} if candidates_id is None else {"msg_id": external.serialize(candidates_id)}
         message = internal.encode_serialized_rows(internal.MsgType.CANDIDATES, client_id, gateway_id, rows, extra)
@@ -57,8 +68,8 @@ class Q5Output:
                 logging.warning("Cliente %s: candidato Q5 demasiado grande descartado", client_id)
                 return
             middle = len(rows) // 2
-            self._send_candidates(client_id, gateway_id, rows[:middle], sent, msg_id, parts)
-            self._send_candidates(client_id, gateway_id, rows[middle:], sent, msg_id, parts)
+            self._prepare_candidates(client_id, gateway_id, rows[:middle], outputs, msg_id, parts)
+            self._prepare_candidates(client_id, gateway_id, rows[middle:], outputs, msg_id, parts)
             return
         if candidates_id is None:
             target = self._next_comparator
@@ -66,15 +77,29 @@ class Q5Output:
         else:
             target = partition.shard_of(candidates_id, len(self._comparators))
         parts.append(candidates_id)
-        self._comparators[target].send(message)
-        name = self._comparison_names[target]
-        sent[name] = sent.get(name, 0) + 1
+        outputs.append(self._output(self._comparison_names[target], message))
+
+    @staticmethod
+    def _output(destination, message):
+        return dict(destination=destination, msg_id=external.deserialize(message).get("msg_id"),
+                    body=message.decode("utf-8"))
+
+    def publisher(self, destination):
+        if destination in self._average_names:
+            return self._averages[self._average_names.index(destination)]
+        return self._comparators[self._comparison_names.index(destination)]
+
+    def prepare_eofs(self, client_id, sent, encode):
+        shard = partition.shard_of(client_id, len(self._averages))
+        names = [self._average_names[shard], *self._comparison_names]
+        return [self._output(name, encode(sent.get(name, 0), name=name)) for name in names]
 
     def send_eofs(self, client_id, sent, encode):
         shard = partition.shard_of(client_id, len(self._averages))
-        self._averages[shard].send(encode(sent.get(self._average_names[shard], 0)))
+        name = self._average_names[shard]
+        self._averages[shard].send(encode(sent.get(name, 0), name=name))
         for name, queue in zip(self._comparison_names, self._comparators):
-            queue.send(encode(sent.get(name, 0)))
+            queue.send(encode(sent.get(name, 0), name=name))
 
     def close(self):
         for queue in self._averages + self._comparators:

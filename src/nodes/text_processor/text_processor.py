@@ -1,16 +1,18 @@
+import hashlib
 import logging
+import re
 import threading
+from dataclasses import dataclass, field
 from typing import List, NamedTuple, Optional
 
-from common.eof import UpstreamTracker
+from common.eof.id_tracker import IdTracker
 from common.protocol import external, internal
+from common.publisher.output_queue import OutputQueue
 from words import extract_words
 
 STOP_POLL_SECONDS = 1
 
 
-# Un texto con sus palabras ya sacadas, que es lo que reciben las salidas de cada consulta. batch_id es el msg_id del
-# batch del que salio, igual para todos los textos de un batch, y las salidas lo usan para ponerle ids a sus mensajes.
 class ProcessedText(NamedTuple):
     url: Optional[str]
     until_2020: Optional[bool]
@@ -19,156 +21,277 @@ class ProcessedText(NamedTuple):
     batch_id: Optional[str] = None
 
 
-# Procesa los textos de los clientes con un hilo de datos y coordina los EOF de los clasificadores con los demas
-# Text processor en un hilo de control. Cada consulta que lo usa aporta una salida con estos metodos:
-#   send_batch(client_id, gateway_id, texts, msg_id) -> {cola: mensajes mandados}
-#   send_eofs(client_id, sent, encode) -> manda encode(cantidad, query=None, name=None) a cada cola; las salidas que
-#                                         ponen ids en sus EOF pasan name, el nombre de la cola, para armar el msg_id
-#   close()
+@dataclass
+class _ClientState:
+    gateway_id: int
+    seen: dict = field(default_factory=dict)
+    processed: set = field(default_factory=set)
+    sent: dict = field(default_factory=dict)
+    eof_prepared: bool = False
+
+
+# Cada entrada compromete estado y salidas en el mismo journal antes del ACK. El emisor reintenta las salidas
+# guardadas. El EOF es una foto local: la cola compartida puede entregar batches nuevos despues, incluso al reiniciar.
 class TextProcessor:
-
-    def __init__(self, processor_id, text_queue, control_input, control_output, outputs,
-                 classifier_amount, stop_words, in_flight_messages):
-        self._processor_id = processor_id
+    def __init__(self, processor_id, open_text_queue, open_control_input, control_outputs, outputs,
+                 classifier_amount, stop_words, recovery_log, *, max_pending_bytes=64 * 1024 * 1024,
+                 recovered=None, retry_seconds=1):
+        if classifier_amount < 1 or max_pending_bytes < 1:
+            raise ValueError("El procesador necesita clasificadores y capacidad positiva")
         self._origin = f"text_processor_{processor_id}"
-        self._text_queue = text_queue
-        self._control_input = control_input
-        self._control_output = control_output
-        self._outputs = outputs
-        self._stop_words = stop_words
-        self._in_flight_messages = in_flight_messages
-        self._classifiers = UpstreamTracker(classifier_amount, check_total=True, check_received=False)
-        self._processed = {}
-        self._sent = {}
-        self._finished = {}
-        self._processed_messages = 0
-        self._control_thread = threading.Thread(target=self._consume_control)
-        self._stopping = False
+        self._open_text_queue = open_text_queue
+        self._open_control_input = open_control_input
+        self._text_queue = self._control_input = None
+        self._control_outputs = dict(control_outputs)
+        self._outputs = list(outputs)
+        self._stop_words = frozenset(stop_words)
+        self._classifier_amount = classifier_amount
+        self._log = recovery_log
+        self._max_pending_bytes = max_pending_bytes
+        self._recovered = recovered
+        self._retry_seconds = retry_seconds
+        self._clients = {}
+        self._outbox = OutputQueue(recovery_log)
+        self._classifiers = self._tracker()
+        self._lock = threading.RLock()
+        self._wake = threading.Event()
+        self._stopping = threading.Event()
+        self._control_ready = threading.Event()
+        self._error = None
+        self._control_thread = threading.Thread(target=self._consume_control, name=self._origin + "-control")
+        self._sender_thread = threading.Thread(target=self._send_outputs, name=self._origin + "-outbox")
 
-    # Arranca el hilo de control y consume la cola de texto hasta que se pida parar, y al final frena el hilo de control.
+    def _tracker(self):
+        return IdTracker({f"classifier_{i}" for i in range(self._classifier_amount)},
+                         source="classifier", check_received=False)
+
+    def recover(self):
+        with self._lock:
+            self._clients.clear()
+            self._classifiers = self._tracker()
+            self._outbox = OutputQueue(self._log)
+            for client_id, record in self._log.recover():
+                if record is None:
+                    raise ValueError("El procesador de texto no retira clientes automaticamente")
+                self._apply(client_id, record)
+        if self._recovered:
+            self._recovered()
+
     def run(self):
-        logging.info(f"Text processor {self._processor_id} consumiendo de texto")
+        self.recover()
         self._control_thread.start()
         try:
-            if not self._stopping:
-                self._text_queue.start_consuming(self._on_message)
+            if not self._control_ready.wait(30):
+                raise TimeoutError("No arranco el control del procesador de texto")
+            if self._error:
+                raise self._error
+            self._sender_thread.start()
+            self._text_queue = self._open_text_queue()
+            logging.info("%s recuperado, consumiendo texto", self._origin)
+            if not self._stopping.is_set():
+                self._text_queue.start_consuming(self._on_message, can_accept=self.can_accept)
         finally:
-            self._stopping = True
-            while self._control_thread.is_alive():
-                self._control_input.stop_consuming()
-                self._control_thread.join(timeout=STOP_POLL_SECONDS)
-        logging.info(f"Text processor {self._processor_id} detenido")
+            self.stop()
+            self._control_thread.join()
+            if self._sender_thread.ident is not None:
+                self._sender_thread.join()
+            if self._text_queue is not None:
+                self._text_queue.close()
+        if self._error:
+            raise self._error
 
-    # Pide cortar el consumo de texto, desde el handler de SIGTERM.
+    def can_accept(self):
+        with self._lock:
+            return not self._stopping.is_set() and self._outbox.pending_bytes < self._max_pending_bytes
+
     def stop(self):
-        self._stopping = True
-        self._text_queue.stop_consuming()
+        self._stopping.set()
+        self._wake.set()
+        for queue in (self._text_queue, self._control_input):
+            if queue is not None:
+                try:
+                    queue.stop_consuming()
+                except Exception:
+                    logging.exception("No se pudo detener un consumidor de texto")
 
-    # Cierra las colas de las salidas.
     def close(self):
+        self.stop()
         for output in self._outputs:
             output.close()
+        for publisher in self._control_outputs.values():
+            publisher.close()
 
-    # Consume los EOF que reenvian los Text processor y, si se corta por un error, frena todo el nodo.
+    def _fail(self, error):
+        self._error = error
+        logging.error("%s detenido para recuperar: %s", self._origin, error)
+        self.stop()
+
     def _consume_control(self):
         try:
-            if not self._stopping:
+            self._control_input = self._open_control_input()
+            self._control_input.run_in_consumer_thread(self._control_ready.set)
+            if not self._stopping.is_set():
                 self._control_input.start_consuming(self._on_control_message)
-        except Exception as e:
-            logging.error(f"Se cortó el consumo de control: {e}")
-            self.stop()
+        except Exception as error:
+            self._fail(error)
+        finally:
+            self._control_ready.set()
+            if self._control_input is not None:
+                self._control_input.close()
 
-    # En el hilo de control: al llegar un EOF de un clasificador le pide al hilo de datos que lo anote.
     def _on_control_message(self, message, ack, nack):
-        try:
-            msg_type, value = internal.decode(message)
-        except external.ProtocolError as e:
-            logging.error(f"Mensaje de control inválido descartado: {e}")
-            ack()
-            return
-        if msg_type in (internal.MsgType.EOF, internal.MsgType.LATE_EOF):
-            self._text_queue.run_in_consumer_thread(lambda: self._on_upstream(msg_type, value))
-        ack()
+        self._receive("control", message, ack)
 
-    # En el hilo de datos: procesa cada batch de texto y reenvia los EOF de los clasificadores a todos los Text processor.
     def _on_message(self, message, ack, nack):
+        self._receive("data", message, ack)
+
+    def _receive(self, source, message, ack):
         try:
-            msg_type, value = internal.decode(message)
-        except external.ProtocolError as e:
-            logging.error(f"Mensaje inválido descartado: {e}")
+            kind, value = internal.decode(message)
+            allowed = (internal.MsgType.EOF, internal.MsgType.LATE_EOF)
+            if source == "data":
+                allowed += (internal.MsgType.TEXTS,)
+            if kind not in allowed or not value.get("msg_id"):
+                raise external.ProtocolError("La entrada de texto requiere tipo valido y msg_id")
+            if kind == internal.MsgType.TEXTS and not re.fullmatch(r"b(0|[1-9][0-9]*):t", value["msg_id"]):
+                raise external.ProtocolError("El texto requiere id de batch canonico")
+            if kind != internal.MsgType.TEXTS:
+                trial = self._tracker()
+                method = trial.add_eof if kind == internal.MsgType.EOF else trial.add_late_eof
+                method(value)
+        except external.ProtocolError as error:
+            logging.error("Mensaje de texto descartado: %s", error)
             ack()
             return
-        if msg_type == internal.MsgType.TEXTS:
-            self._process_texts(value["client_id"], value["gateway_id"], value["texts"], value.get("msg_id"))
-        elif msg_type in (internal.MsgType.EOF, internal.MsgType.LATE_EOF):
-            self._control_output.send(message)
-            logging.info(f"Cliente {value['client_id']}: {msg_type.name} de {value['origin']} reenviado a los Text processor")
-        self._processed_messages += 1
-        self._forget_finished_clients()
-        ack()
+        signature = hashlib.sha256(message).hexdigest()
+        try:
+            with self._lock:
+                if self._stopping.is_set():
+                    return
+                client_id, gateway_id = value["client_id"], value["gateway_id"]
+                state = self._clients.get(client_id) or _ClientState(gateway_id)
+                if state.gateway_id != gateway_id:
+                    raise ValueError("Cambio el gateway del cliente")
+                key = (source, value["msg_id"])
+                if key in state.seen:
+                    if state.seen[key] != signature:
+                        raise ValueError("Cambio el contenido de una entrada de texto")
+                    ack()
+                    return
+                record = self._prepare(source, kind, value, message, state)
+                record.update(type="INPUT_COMMITTED", input=list(key), input_sha256=signature, gateway_id=gateway_id)
+                self._log.append(client_id, record)
+                self._apply(client_id, record)
+                ack()
+                self._wake.set()
+        except Exception as error:
+            self._fail(error)
+            raise
 
-    # Saca las palabras de un batch, se las da a cada salida y lo cuenta, o manda un LATE_EOF si el cliente ya habia terminado.
-    def _process_texts(self, client_id, gateway_id, texts, msg_id=None):
-        processed_texts = [
-            ProcessedText(text.url, text.until_2020, text.language, extract_words(text.abstract, self._stop_words),
-                          msg_id)
-            for text in texts
-        ]
-        sent = {}
-        for output in self._outputs:
-            for destination, count in output.send_batch(client_id, gateway_id, processed_texts, msg_id).items():
-                sent[destination] = sent.get(destination, 0) + count
-        logging.info(f"Cliente {client_id}: {len(texts)} textos procesados")
-        if client_id in self._finished:
+    def _prepare(self, source, kind, value, message, state):
+        client_id, gateway_id = value["client_id"], value["gateway_id"]
+        delta, outputs = {}, []
+        if kind == internal.MsgType.TEXTS:
+            msg_id = value["msg_id"]
+            if self._classifiers.is_complete(client_id) and msg_id not in self._classifiers.sent_ids(client_id):
+                raise ValueError("Texto no anunciado por los clasificadores")
+            texts = [ProcessedText(t.url, t.until_2020, t.language, extract_words(t.abstract, self._stop_words), msg_id)
+                     for t in value["texts"]]
             for output in self._outputs:
-                output.send_eofs(
-                    client_id,
-                    sent,
-                    lambda count, query=None, name=None: internal.encode_late_eof(
-                        client_id, gateway_id, self._origin, 1, count, query,
-                        msg_id=f"{self._origin}:late:{msg_id or self._processed_messages}:{name}" if name else None,
-                    ),
-                )
-            logging.info(f"Cliente {client_id}: batch tardío, LATE_EOF enviado")
-            return
-        self._processed[client_id] = self._processed.get(client_id, 0) + 1
-        client_sent = self._sent.setdefault(client_id, {})
-        for destination, count in sent.items():
-            client_sent[destination] = client_sent.get(destination, 0) + count
-
-    # En el hilo de datos: anota el EOF de un clasificador y, si ya estan todos, termina ese cliente.
-    def _on_upstream(self, msg_type, value):
-        client_id = value["client_id"]
-        if client_id in self._finished:
-            logging.warning(f"Cliente {client_id}: {msg_type.name} de {value['origin']} ignorado, el cliente ya terminó")
-            return
-        if msg_type == internal.MsgType.EOF:
-            self._classifiers.add_eof(value)
+                outputs.extend(output.prepare_batch(client_id, gateway_id, texts, msg_id))
+            sent = {}
+            for output in outputs:
+                sent.setdefault(output["destination"], []).append(output["msg_id"])
+            delta = dict(batch_id=msg_id, sent=sent)
+            if state.eof_prepared:
+                outputs += self._eofs(client_id, gateway_id, [msg_id], sent, late=msg_id)
+        elif source == "data":
+            outputs = [dict(destination=route, msg_id=value["msg_id"], body=message.decode("utf-8"))
+                       for route in self._control_outputs]
         else:
-            self._classifiers.add_late_eof(value)
-        if self._classifiers.is_complete(client_id):
-            self._finish_client(client_id, value["gateway_id"])
+            complete, expected_texts = self._classifiers.preview_control(value, kind == internal.MsgType.EOF)
+            delta = dict(upstream=dict(kind=int(kind), value=value))
+            if complete:
+                if not state.processed <= expected_texts:
+                    raise ValueError("Texto no anunciado por los clasificadores")
+                if not state.eof_prepared:
+                    outputs = self._eofs(client_id, gateway_id, sorted(state.processed),
+                                         {name: sorted(ids) for name, ids in state.sent.items()},
+                                         total=len(expected_texts))
+                    delta["eof_prepared"] = True
+        return dict(state=delta, outputs=outputs)
 
-    # Manda el EOF propio de un cliente a cada destino con lo que proceso y le mando, y lo marca como terminado.
-    def _finish_client(self, client_id, gateway_id):
-        total = self._classifiers.total_sent(client_id)
-        processed = self._processed.pop(client_id, 0)
-        sent = self._sent.pop(client_id, {})
+    def _eofs(self, client_id, gateway_id, processed, sent, *, total=None, late=None):
+        def encode(count, query=None, name=None):
+            ids = sent.get(name, [])
+            suffix = f"late:{late}" if late else "eof"
+            extra = dict(msg_id=f"{self._origin}:{suffix}:{name}", processed_ids=processed, sent_ids=ids)
+            if late:
+                return internal.encode_late_eof(client_id, gateway_id, self._origin, len(processed), len(ids),
+                                                query, **extra)
+            return internal.encode_eof(client_id, gateway_id, self._origin, len(processed), total, len(ids),
+                                       query, **extra)
+        outputs = []
         for output in self._outputs:
-            output.send_eofs(
-                client_id,
-                sent,
-                lambda count, query=None, name=None: internal.encode_eof(
-                    client_id, gateway_id, self._origin, processed, total, count, query,
-                    msg_id=f"{self._origin}:eof:{name}" if name else None,
-                ),
-            )
-        self._classifiers.forget(client_id)
-        self._finished[client_id] = self._processed_messages
-        logging.info(f"Cliente {client_id}: EOF enviado ({processed} de {total} textos procesados acá)")
+            outputs.extend(output.prepare_eofs(client_id, {name: len(ids) for name, ids in sent.items()}, encode))
+        return outputs
 
-    # Olvida los clientes terminados que ya no pueden tener batches en vuelo.
-    def _forget_finished_clients(self):
-        for client_id, finished_at in list(self._finished.items()):
-            if self._processed_messages - finished_at >= self._in_flight_messages:
-                del self._finished[client_id]
+    def _apply(self, client_id, record):
+        if record["type"] == "INPUT_COMMITTED":
+            state = self._clients.setdefault(client_id, _ClientState(record["gateway_id"]))
+            state.seen[tuple(record["input"])] = record["input_sha256"]
+            delta = record["state"]
+            if "batch_id" in delta:
+                state.processed.add(delta["batch_id"])
+                for name, ids in delta["sent"].items():
+                    state.sent.setdefault(name, set()).update(ids)
+            if "upstream" in delta:
+                upstream = delta["upstream"]
+                method = (self._classifiers.add_eof if upstream["kind"] == internal.MsgType.EOF
+                          else self._classifiers.add_late_eof)
+                method(upstream["value"])
+            state.eof_prepared |= delta.get("eof_prepared", False)
+        elif record["type"] != "OUTPUT_CONFIRMED":
+            raise ValueError("Registro de texto desconocido")
+        self._outbox.apply(client_id, record)
+
+    def _publisher(self, destination):
+        if destination in self._control_outputs:
+            return self._control_outputs[destination]
+        for output in self._outputs:
+            try:
+                return output.publisher(destination)
+            except ValueError:
+                continue
+        raise ValueError(f"Destino de texto desconocido: {destination}")
+
+    def _send_one(self):
+        with self._lock:
+            item = self._outbox.peek()
+        if item is None:
+            return False
+        publisher = self._publisher(item.destination)
+        try:
+            publisher.send(item.body)
+        except Exception as error:
+            logging.warning("Salida de texto %s pendiente: %s", item.message_id, error)
+            self._stopping.wait(self._retry_seconds)
+            return True
+        with self._lock:
+            self._outbox.confirm(item.client_id, item.message_id, item.destination)
+        return True
+
+    def drain(self):
+        while self._send_one():
+            pass
+
+    def _send_outputs(self):
+        try:
+            while not self._stopping.is_set():
+                self._wake.clear()
+                if not self._send_one():
+                    self._wake.wait(STOP_POLL_SECONDS)
+        except Exception as error:
+            self._fail(error)
+        finally:
+            self.close()

@@ -379,6 +379,10 @@ services:
       WORD_COUNTER_AMOUNT: 5
       AVERAGE_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/text_processor_0:/data
 
   text_processor_1:
     build:
@@ -396,6 +400,10 @@ services:
       WORD_COUNTER_AMOUNT: 5
       AVERAGE_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/text_processor_1:/data
 
   text_processor_2:
     build:
@@ -413,6 +421,10 @@ services:
       WORD_COUNTER_AMOUNT: 5
       AVERAGE_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/text_processor_2:/data
 
   text_processor_3:
     build:
@@ -430,6 +442,10 @@ services:
       WORD_COUNTER_AMOUNT: 5
       AVERAGE_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/text_processor_3:/data
 
   text_processor_4:
     build:
@@ -447,6 +463,10 @@ services:
       WORD_COUNTER_AMOUNT: 5
       AVERAGE_AMOUNT: 5
       COMPARATOR_AMOUNT: 5
+      DATA_DIR: /data
+      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
+    volumes:
+      - ./.state/text_processor_4:/data
 
   average_0:
     build:

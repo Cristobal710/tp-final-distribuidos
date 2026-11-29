@@ -45,7 +45,7 @@ class UpstreamTracker:
         state.sent += value["sent"]
 
     # Registra un mensaje de datos recibido.
-    def add_message(self, client_id):
+    def add_message(self, client_id, msg_id=None):
         self._state(client_id).received += 1
 
     # Dice si ya llegaron todos los EOF y se cumplen las cuentas pedidas.

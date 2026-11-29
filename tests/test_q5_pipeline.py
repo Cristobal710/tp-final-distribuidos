@@ -68,6 +68,8 @@ def classifier_streams(client_id, gateway_id, articles, batch_size):
                 stream.append(internal.encode_texts(client_id, gateway_id, texts, f"b{number}:t"))
         stream.append(internal.encode_eof(
             client_id, gateway_id, f"classifier_{classifier}", len(mine), len(batches), len(stream),
+            msg_id=f"classifier_{classifier}:eof:texto", processed_ids=[f"b{n}" for n in mine],
+            sent_ids=[internal.decode(message)[1]["msg_id"] for message in stream],
         ))
         streams.append(stream)
     return streams
@@ -86,7 +88,8 @@ def repeat_data(messages):
     repeated = []
     for message in messages:
         repeated.append(message)
-        if internal.decode(message)[0] in (internal.MsgType.PARTIAL_AVERAGE, internal.MsgType.CANDIDATES):
+        if internal.decode(message)[0] in (internal.MsgType.PARTIAL_AVERAGE, internal.MsgType.CANDIDATES,
+                                          internal.MsgType.EOF, internal.MsgType.LATE_EOF):
             repeated.append(message)
     return repeated
 
@@ -102,7 +105,9 @@ class Q5PipelineTest(unittest.TestCase):
 
     def run_pipeline(self, clients, processors=2, average_amount=2, comparator_amount=2,
                      batch_size=2, seed=0, order="random", delay_text=False, delay_stats=False, delay_candidates=False,
-                     duplicate=False, restart_every=0):
+                     duplicate=False, restart_every=0, duplicate_text=False, restart_text=False):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
         rng = random.Random(seed)
         average_queues = [OutputQueue() for _ in range(average_amount)]
         candidate_queues = [OutputQueue() for _ in range(comparator_amount)]
@@ -114,7 +119,11 @@ class Q5PipelineTest(unittest.TestCase):
                 WordsOutput("palabras", word_queues, 2, 1000),
                 Q5Output("promedio", average_queues, "comparacion", candidate_queues, 2, 1000),
             ]
-            text_processors.append(TextProcessor(i, ConsumerQueue(), None, control, outputs, 2, STOP_WORDS, 1))
+            worker = TextProcessor(i, ConsumerQueue, lambda: None, {"control": control}, outputs, 2, STOP_WORDS,
+                                   JsonlRecoveryLog(Path(temporary.name) / f"tp{i}"))
+            worker.recover()
+            worker._text_queue = ConsumerQueue()
+            text_processors.append(worker)
         control.workers = text_processors
         messages = interleave([stream for client, gateway, articles in clients
                                for stream in classifier_streams(client, gateway, articles, batch_size)], rng)
@@ -123,8 +132,22 @@ class Q5PipelineTest(unittest.TestCase):
         for i, message in enumerate(messages):
             worker = text_processors[i % processors]
             worker._text_queue.deliver(worker, message)
+            if duplicate_text and internal.decode(message)[0] == internal.MsgType.TEXTS:
+                other = text_processors[(i + 1) % processors]
+                other._text_queue.deliver(other, message)
+            if restart_text:
+                index = i % processors
+                restarted = TextProcessor(index, ConsumerQueue, lambda: None, {"control": control}, worker._outputs,
+                                          2, STOP_WORDS, JsonlRecoveryLog(Path(temporary.name) / f"tp{index}"))
+                restarted.recover()
+                restarted._text_queue = ConsumerQueue()
+                text_processors[index] = restarted
             for peer in text_processors:
                 peer._text_queue.pump()
+                peer.drain()
+
+        for peer in text_processors:
+            peer.drain()
 
         # Q3/Q4 conserva su salida mientras Q5 participa en el mismo Text processor.
         for client, _, articles in clients:
@@ -133,9 +156,11 @@ class Q5PipelineTest(unittest.TestCase):
                 if a.abstract is not None:
                     expected_words.update(clean_words(a.abstract))
             actual_words = Counter()
+            seen_words = set()
             for queue in word_queues:
                 for value in queue.decoded(internal.MsgType.WORDS):
-                    if value["client_id"] == client:
+                    if value["client_id"] == client and value["msg_id"] not in seen_words:
+                        seen_words.add(value["msg_id"])
                         for row in value["words"]:
                             actual_words[row.word] += row.articles
             self.assertEqual(actual_words, expected_words)
@@ -257,6 +282,11 @@ class Q5PipelineTest(unittest.TestCase):
             finally:
                 for worker in comparators:
                     worker.close()
+
+    def test_text_processor_restarts_cross_replica_redelivery_and_control_replay(self):
+        self.run_pipeline([("a", 0, sample_articles() * 2), ("b", 7, sample_articles())],
+                          duplicate_text=True, restart_text=True, duplicate=True,
+                          delay_text=True, restart_every=2)
 
     def test_pipeline_matches_direct_computation(self):
         self.run_pipeline([("c1", 0, sample_articles())])

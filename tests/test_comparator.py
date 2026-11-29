@@ -11,6 +11,7 @@ from tests.q2_fakes import ConsumerQueue, OutputQueue, noop
 class ComparatorTest(unittest.TestCase):
 
     def setUp(self):
+        self.data_numbers = {}
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.results = {}
@@ -51,7 +52,12 @@ class ComparatorTest(unittest.TestCase):
             self.averages.pump()
 
     def eof(self, origin, processed=1, total=2, sent=1, client="c1", gateway=3):
-        self.input.deliver(self.worker, internal.encode_eof(client, gateway, origin, processed, total, sent))
+        start = 0 if origin == "text_processor_0" else total - processed
+        processed_ids = [f"b{i}:t" for i in range(start, start + processed)]
+        sent_ids = [f"b{i}:t:c0" for i in range(start, start + sent)]
+        self.input.deliver(self.worker, internal.encode_eof(
+            client, gateway, origin, processed, total, sent, msg_id=f"{origin}:eof:c0",
+            processed_ids=processed_ids, sent_ids=sent_ids))
 
     def result_rows(self, gateway=3):
         if gateway not in self.results:
@@ -123,7 +129,8 @@ class ComparatorTest(unittest.TestCase):
         self.eof("text_processor_0", 0, 1, 0)
         self.eof("text_processor_1", 0, 1, 0)
         self.assertEqual(self.results[3].decoded(internal.MsgType.EOF), [])
-        self.input.deliver(self.worker, internal.encode_late_eof("c1", 3, "text_processor_0", 1, 1))
+        self.input.deliver(self.worker, internal.encode_late_eof("c1", 3, "text_processor_0", 1, 1,
+                msg_id="text_processor_0:late:b0:t:c0", processed_ids=["b0:t"], sent_ids=["b0:t:c0"]))
         self.assertEqual(len(self.results[3].decoded(internal.MsgType.EOF)), 1)
 
     def test_draining_takes_one_pending_message_per_step(self):

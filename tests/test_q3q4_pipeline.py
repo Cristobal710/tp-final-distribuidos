@@ -1,6 +1,8 @@
 import random
 import tempfile
 import unittest
+from pathlib import Path
+from common.storage import JsonlRecoveryLog
 from collections import Counter
 
 from common.protocol import internal
@@ -84,6 +86,8 @@ def classifier_streams(client_id, gateway_id, articles, batch_size):
         stream.append(internal.encode_eof(
             client_id, gateway_id, f"classifier_{classifier}", len(mine), len(batches), len(mine),
             msg_id=f"classifier_{classifier}:eof:texto",
+            processed_ids=[f"b{classifier + 2 * i}" for i in range(len(mine))],
+            sent_ids=[f"b{classifier + 2 * i}:t" for i in range(len(mine))],
         ))
         streams.append(stream)
     return streams
@@ -105,14 +109,19 @@ class PipelineTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
 
-    def run_pipeline(self, texto_messages, delay_last_data_message=False):
+    def run_pipeline(self, texto_messages, delay_last_data_message=False, duplicate_text=False, restart_text=False):
+        self.run_number = getattr(self, "run_number", 0) + 1
         shard_queues = self.shard_queues = [RawQueue() for _ in range(WORD_COUNTERS)]
         control = GroupControl()
         self.processors = []
         for processor_id in range(TEXT_PROCESSORS):
             output = WordsOutput("palabras", shard_queues, 7, 1_000_000)
             queue = FakeTextQueue([], FakeControlInput())
-            processor = TextProcessor(processor_id, queue, FakeControlInput(), control, [output], 2, STOP_WORDS, 1)
+            processor = TextProcessor(processor_id, lambda: queue, lambda: None,
+                                      {"control": control}, [output], 2, STOP_WORDS,
+                                      JsonlRecoveryLog(Path(self.directory.name) / f"tp{processor_id}-{self.run_number}"))
+            processor.recover()
+            processor._text_queue = queue
             self.processors.append(processor)
         control.processors = self.processors
         delayed = None
@@ -124,11 +133,25 @@ class PipelineTest(unittest.TestCase):
             processor = self.processors[i % TEXT_PROCESSORS]
             processor._text_queue._run_pending()
             processor._on_message(message, noop, noop)
+            if duplicate_text and internal.decode(message)[0] == MsgType.TEXTS:
+                self.processors[(i + 1) % TEXT_PROCESSORS]._on_message(message, noop, noop)
+            if restart_text:
+                index = i % TEXT_PROCESSORS
+                restarted = TextProcessor(index, lambda: queue, lambda: None, {"control": control}, processor._outputs,
+                                          2, STOP_WORDS,
+                                          JsonlRecoveryLog(Path(self.directory.name) / f"tp{index}-{self.run_number}"))
+                restarted.recover()
+                restarted._text_queue = processor._text_queue
+                self.processors[index] = restarted
+            for peer in self.processors:
+                peer.drain()
         for processor in self.processors:
             processor._text_queue._run_pending()
         if delayed is not None:
             late_processor = self.processors[0]
             late_processor._on_message(delayed, noop, noop)
+        for processor in self.processors:
+            processor.drain()
         outputs = {"join_q3.0": RawQueue(), "top20.0": RawQueue()}
         results = {}
 
@@ -184,6 +207,14 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(top, expected_top)
         self.assertEqual([e["sent"] for e in eofs[3]], [q3_messages])
         self.assertEqual([e["sent"] for e in eofs[4]], [q4_messages])
+
+    def test_restarts_and_redelivery_to_another_processor_preserve_q3_q4(self):
+        rng = random.Random(42)
+        articles = make_articles(rng, 80)
+        streams = classifier_streams("c1", 0, articles, 3)
+        results = self.run_pipeline(interleave(streams, rng), duplicate_text=True, restart_text=True,
+                                    delay_last_data_message=True)
+        self.check_client(results, 0, articles)
 
     def test_one_client_matches_the_direct_computation(self):
         rng = random.Random(1)

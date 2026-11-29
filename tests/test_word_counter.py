@@ -8,18 +8,25 @@ from word_buckets import WordBuckets
 from word_counter import WordCounter
 
 
-def words_message(client_id, *words, gateway_id=0, msg_id=None):
+def words_message(client_id, *words, gateway_id=0, msg_id="b0:t:w1.0"):
     rows = [articles.encode_row(internal.Word(*word)) for word in words]
-    fields = {"msg_id": external.serialize(msg_id or unique_id("w"))}
+    fields = {"msg_id": external.serialize(msg_id)}
     return internal.encode_serialized_rows(MsgType.WORDS, client_id, gateway_id, rows, fields)
 
 
 def eof_message(client_id, origin, processed, total, sent, gateway_id=0, msg_id=None):
-    return internal.encode_eof(client_id, gateway_id, origin, processed, total, sent, msg_id=msg_id or unique_id("eof"))
+    start = 0 if origin == "text_processor_0" else total - processed
+    processed_ids = [f"b{i}:t" for i in range(start, start + processed)]
+    # Una entrada puede producir varias partes para este shard.
+    parent = start if processed else 0
+    sent_ids = [f"b{parent}:t:w1.{i}" for i in range(sent)]
+    return internal.encode_eof(client_id, gateway_id, origin, processed, total, sent,
+                               msg_id=msg_id or unique_id("eof"), processed_ids=processed_ids, sent_ids=sent_ids)
 
 
 def late_eof_message(client_id, origin, processed, sent, gateway_id=0, msg_id=None):
-    return internal.encode_late_eof(client_id, gateway_id, origin, processed, sent, msg_id=msg_id or unique_id("late"))
+    return internal.encode_late_eof(client_id, gateway_id, origin, processed, sent, msg_id=msg_id or unique_id("late"),
+                                    processed_ids=["b1:t"], sent_ids=[f"b1:t:w1.{i}" for i in range(sent)])
 
 
 class WordCounterTest(unittest.TestCase):
@@ -49,17 +56,17 @@ class WordCounterTest(unittest.TestCase):
 
     def test_waits_for_every_text_processor_and_every_words_message(self):
         self.run_counter(
-            words_message("c1", ("sol", 1, True, True)),
+            words_message("c1", ("sol", 1, True, True), msg_id="b0:t:w1.0"),
             eof_message("c1", "text_processor_0", 1, 2, 2),
             eof_message("c1", "text_processor_1", 1, 2, 0),
         )
         self.assertEqual(self.joins[0].sent, [])
         self.assertEqual(self.tops[0].sent, [])
         self.run_counter(
-            words_message("c1", ("sol", 1, True, True)),
+            words_message("c1", ("sol", 1, True, True), msg_id="b0:t:w1.0"),
             eof_message("c1", "text_processor_0", 1, 2, 2),
             eof_message("c1", "text_processor_1", 1, 2, 0),
-            words_message("c1", ("luna", 2, True, False)),
+            words_message("c1", ("luna", 2, True, False), msg_id="b0:t:w1.1"),
         )
         self.assertEqual(self.shared_words(self.joins[0]), ["sol"])
         self.assertEqual(self.top_words(self.tops[0]), [("luna", 2), ("sol", 1)])
@@ -74,14 +81,14 @@ class WordCounterTest(unittest.TestCase):
             eof_message("c1", "text_processor_0", 1, 2, 0),
             eof_message("c1", "text_processor_1", 0, 2, 0),
             late_eof_message("c1", "text_processor_1", 1, 1),
-            words_message("c1", ("sol", 1, True, True)),
+            words_message("c1", ("sol", 1, True, True), msg_id="b1:t:w1.0"),
         )
         self.assertEqual(self.shared_words(self.joins[0]), ["sol"])
 
     def test_a_word_is_shared_when_it_shows_up_in_both_languages_even_in_different_messages(self):
         self.run_counter(
-            words_message("c1", ("sol", 2, True, False), ("luna", 1, True, False)),
-            words_message("c1", ("sol", 1, False, True), ("etoile", 3, False, True)),
+            words_message("c1", ("sol", 2, True, False), ("luna", 1, True, False), msg_id="b0:t:w1.0"),
+            words_message("c1", ("sol", 1, False, True), ("etoile", 3, False, True), msg_id="b0:t:w1.1"),
             eof_message("c1", "text_processor_0", 2, 2, 2),
             eof_message("c1", "text_processor_1", 0, 2, 0),
         )
@@ -90,8 +97,8 @@ class WordCounterTest(unittest.TestCase):
     def test_top_counts_articles_of_both_languages_and_breaks_ties_alphabetically(self):
         self.run_counter(
             words_message("c1", ("zeta", 5, True, False), ("beta", 5, True, False), ("alfa", 5, False, True),
-                          ("gamma", 9, True, True), ("delta", 1, True, False)),
-            words_message("c1", ("beta", 2, False, True), ("epsilon", 4, True, False)),
+                          ("gamma", 9, True, True), ("delta", 1, True, False), msg_id="b0:t:w1.0"),
+            words_message("c1", ("beta", 2, False, True), ("epsilon", 4, True, False), msg_id="b0:t:w1.1"),
             eof_message("c1", "text_processor_0", 2, 2, 2),
             eof_message("c1", "text_processor_1", 0, 2, 0),
             top_size=3,
@@ -100,8 +107,8 @@ class WordCounterTest(unittest.TestCase):
 
     def test_sends_the_eof_after_the_data_with_what_it_received_and_sent(self):
         self.run_counter(
-            words_message("c1", ("a", 1, True, True), ("b", 1, True, True), ("c", 1, True, True)),
-            words_message("c1", ("d", 1, True, True)),
+            words_message("c1", ("a", 1, True, True), ("b", 1, True, True), ("c", 1, True, True), msg_id="b0:t:w1.0"),
+            words_message("c1", ("d", 1, True, True), msg_id="b0:t:w1.1"),
             eof_message("c1", "text_processor_0", 2, 2, 2),
             eof_message("c1", "text_processor_1", 0, 2, 0),
             max_rows=2,
@@ -131,7 +138,7 @@ class WordCounterTest(unittest.TestCase):
         events = []
         for client in clients:
             events += [
-                words_message(client, ("sol", 1, True, True)),
+                words_message(client, ("sol", 1, True, True), msg_id="b0:t:w1.0"),
                 eof_message(client, "text_processor_0", 1, 1, 1),
                 eof_message(client, "text_processor_1", 0, 1, 0),
             ]
@@ -143,8 +150,8 @@ class WordCounterTest(unittest.TestCase):
 
     def test_clients_do_not_mix_and_their_files_are_deleted(self):
         self.run_counter(
-            words_message("c1", ("sol", 1, True, False)),
-            words_message("c2", ("sol", 1, False, True), gateway_id=1),
+            words_message("c1", ("sol", 1, True, False), msg_id="b0:t:w1.0"),
+            words_message("c2", ("sol", 1, False, True), gateway_id=1, msg_id="b0:t:w1.0"),
             eof_message("c1", "text_processor_0", 1, 1, 1),
             eof_message("c1", "text_processor_1", 0, 1, 0),
             eof_message("c2", "text_processor_0", 1, 1, 1, gateway_id=1),
@@ -157,8 +164,8 @@ class WordCounterTest(unittest.TestCase):
     def test_every_appearance_of_a_word_is_kept_until_the_client_is_closed(self):
         words = [f"palabra{i}" for i in range(30)]
         self.run_counter(
-            words_message("c1", *[(word, 1, True, False) for word in words]),
-            words_message("c1", *[(word, 1, False, True) for word in words[:10]]),
+            words_message("c1", *[(word, 1, True, False) for word in words], msg_id="b0:t:w1.0"),
+            words_message("c1", *[(word, 1, False, True) for word in words[:10]], msg_id="b0:t:w1.1"),
             buckets=4,
         )
         stored = sorted(row[0] for rows in self.counter._stored_data("c1") for row in rows)
@@ -166,8 +173,8 @@ class WordCounterTest(unittest.TestCase):
 
     def test_the_result_does_not_depend_on_the_amount_of_buckets(self):
         events = [
-            words_message("c1", *[(f"palabra{i}", i % 7 + 1, i % 2 == 0, i % 3 == 0) for i in range(40)]),
-            words_message("c1", *[(f"palabra{i}", 2, i % 5 == 0, True) for i in range(0, 40, 4)]),
+            words_message("c1", *[(f"palabra{i}", i % 7 + 1, i % 2 == 0, i % 3 == 0) for i in range(40)], msg_id="b0:t:w1.0"),
+            words_message("c1", *[(f"palabra{i}", 2, i % 5 == 0, True) for i in range(0, 40, 4)], msg_id="b0:t:w1.1"),
             eof_message("c1", "text_processor_0", 2, 2, 2),
             eof_message("c1", "text_processor_1", 0, 2, 0),
         ]

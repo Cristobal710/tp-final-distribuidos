@@ -1,7 +1,7 @@
 import logging
 
 from common import partition
-from common.eof import UpstreamTracker
+from common.eof.id_tracker import IdTracker
 from common.protocol import articles, internal
 from q3q4.outputs import RowOutputs
 from q3q4.stage import Stage
@@ -16,7 +16,7 @@ class WordCounter(Stage):
     def __init__(self, counter_id, open_input_queue, open_output, buckets, join_prefix, join_amount, top_prefix,
                  top_amount, text_processor_amount, top_size, max_rows, max_bytes, recovery_log, payloads, **options):
         origin = f"word_counter_{counter_id}"
-        upstream = UpstreamTracker(text_processor_amount, check_total=True, check_received=True)
+        upstream = IdTracker({f"text_processor_{i}" for i in range(text_processor_amount)}, source="text_processor")
         super().__init__(f"Contador de palabras {counter_id}", origin, open_input_queue, open_output, upstream,
                          internal.MsgType.WORDS, recovery_log, payloads=payloads, **options)
         self._buckets = buckets

@@ -31,6 +31,8 @@ La fase con caché caliente exige cero pedidos HTTP nuevos.
 
 `make test-q2-recovery`: verifica recuperacion de Q2 con SIGKILL, procesos reales, RabbitMQ aislado y HTTP local.
 
+`make test-text-recovery`: verifica el Text processor con RabbitMQ aislado, SIGKILL antes del ACK y de registrar una confirmacion de salida, y reentrega a otra replica.
+
 `make test-full`: construye una particion real de 2 GB desde `~/Downloads/distr_dataset.zip`, ejecuta un solo
 cliente contra todos los nodos y compara Q1–Q5 recibidas por TCP contra un calculo independiente.
 Requiere Docker, Python 3 e Internet para las imagenes reales. Ver [detalle de la suite](tests/full_suite/README.md).
@@ -353,6 +355,8 @@ La política Wikimedia es fija: cinco intentos totales y esperas de 15, 30, 45 y
 | `WORDS_QUEUE_PREFIX` | Prefijo de las colas de los contadores, a las que se les agrega `.<shard>` | `palabras` |
 | `AVERAGE_QUEUE_PREFIX` | Prefijo de las colas de estadisticas de Q5 por hash del cliente | `promedio` |
 | `COMPARISON_QUEUE_PREFIX` | Prefijo de las colas de candidatos de Q5 por comparador | `comparacion` |
+| `DATA_DIR` | Directorio del journal privado de la replica | `/data` |
+| `OUTBOX_MAX_PENDING_BYTES` | Umbral de bytes pendientes antes de pausar datos | `67108864` |
 | `MAX_BATCH_ROWS` | Máximo de filas por mensaje de palabras | `2000` |
 | `MAX_BATCH_BYTES` | Máximo de bytes por mensaje de palabras | `1048576` |
 
@@ -446,9 +450,15 @@ Ver [recuperación de Q2](docs/recuperacion_q2.md) para orden de persistencia, f
 
 Q3 y Q4 comparten el Text processor con Q5. El Text processor saca las palabras de cada abstract una sola vez (igual que el notebook de referencia: minusculas, `\b\w+\b`, sin las stopwords de NLTK en ingles y frances ni numeros) y se las da a la salida de cada consulta. Cada salida implementa:
 
-- `send_batch(client_id, gateway_id, texts) -> {cola: mensajes mandados}`: recibe una lista de `ProcessedText(url, until_2020, language, words)`, donde `words` es la lista de palabras del abstract con repetidas, y publica lo que necesita su consulta.
-- `send_eofs(client_id, sent, encode)`: manda `encode(cantidad, query=None)` a sus destinos, con la cantidad de mensajes que se le mando a cada uno. client_id permite elegir el shard de Average aunque no haya recibido datos historicos.
-- `close()`.
+- `prepare_batch(client_id, gateway_id, texts, msg_id)`: recibe los `ProcessedText` y devuelve sobres `{destination, msg_id, body}` sin publicar. Los ids y destinos dependen del batch de entrada.
+- `prepare_eofs(client_id, sent, encode)`: prepara controles para todos sus destinos, incluyendo los vacios. Cada destino tiene un id de control propio.
+- `publisher(destination)` y `close()`: permiten al emisor usar y cerrar los publicadores existentes.
+
+El Text processor guarda en un solo `INPUT_COMMITTED` la identidad de entrada, el cambio de estado y los cuerpos completos de salida, antes del ACK. Datos y controles usan el mismo journal y un lock; cada consumidor confirma en su propio hilo. La outbox publica despues, espera publisher confirm y guarda `OUTPUT_CONFIRMED` antes de retirar la salida. Un envio incierto se repite con los mismos bytes e id. La recuperacion termina antes de abrir consumidores y el emisor retoma salidas aunque no haya entradas nuevas.
+
+Cada replica monta `.state/text_processor_<id>:/data`. La capacidad de la outbox pausa datos sin bloquear el loop del broker. El EOF local conserva una foto inmutable; un batch nuevo posterior compromete sus salidas y `LATE_EOF` juntos. Los journals y metadatos de deduplicacion se retienen: el gateway actual no emite `CLIENT_DONE`, y un EOF local o una outbox vacia no prueban que la cola compartida ya no entregara trabajo.
+
+Se mantienen los supuestos de gateway y broker vivos, identidad y disco preservados, y topologia, limites de batching y stopwords fijos durante la ejecucion. Desplegar entre ejecuciones con journals nuevos para Text processor, WordCounter, Average y Comparator; conservar aparte los anteriores, cuyos controles numericos no tienen las identidades necesarias para este protocolo.
 
 La salida de Q3 y Q4 es `WordsOutput`. Q5 usa `Q5Output`, registrada junto a ella en `text_processor/main.py`. Los tipos de mensaje 7 a 9 de `internal.py` son de Q3 y Q4; los tipos 11 a 13 son de Q5.
 
@@ -456,10 +466,11 @@ Cada palabra va al contador `shard_of(palabra, WORD_COUNTER_AMOUNT)`. El contado
 
 ### EOF
 
-Cada EOF trae `processed`, `total` y `sent`, y despues de mandarlo un nodo avisa con `LATE_EOF` lo que procese de mas. `common/eof/UpstreamTracker` los junta:
+Cada EOF conserva `processed`, `total` y `sent` e incluye `msg_id`, `processed_ids` y `sent_ids` en la entrada del Text processor y sus consumidores directos. `common/eof/IdTracker` combina uniones de ids; repetir un EOF, un `LATE_EOF` o un batch en otra replica no aumenta las cuentas.
 
-- El Text processor comparte una cola con los demas, asi que reenvia cada EOF de los clasificadores a todos por el exchange de control. Cuando tiene el de todos los clasificadores y lo procesado por ellos es igual al total, sabe cuantos textos hubo y manda su EOF a todos los contadores.
-- Los contadores, el Join Q3 y el Top 20 final tienen una cola propia por instancia. Terminan a un cliente cuando llegaron los EOF de todos los nodos de la etapa anterior, la suma de lo procesado es igual al total y recibieron todos los mensajes que esos nodos dicen haber mandado.
+- El Text processor reenvia cada control del clasificador a las colas durables del grupo mediante la outbox. Espera todos los clasificadores y cobertura de los batches `b0` a `b<N-1>`. La union de sus `sent_ids` determina cuantos batches de texto existen, incluso si algunos batches de articulos no produjeron texto.
+- WordCounter, Average y Comparator esperan todos los Text processor, cobertura del total de textos unicos y recepcion exacta de la union de salidas anunciadas para su destino. Los controles y sus identidades se conservan en sus journals.
+- Join Q3 y Top 20 mantienen `UpstreamTracker` y sus cuentas existentes, con entradas deduplicadas por id.
 
 ## Q5
 
@@ -470,12 +481,12 @@ cuenta como cero palabras y, si es historico, igual suma un articulo al denomina
 
 `Q5Output` publica un `PartialAverage(total_words, article_count)` por batch con articulos historicos en
 `promedio.<shard_of(client_id, AVERAGE_AMOUNT)>`. Los candidatos `CandidateArticle(url, word_count)` van en batches
-por round-robin a `comparacion.<id>`. Los limites de Q5 incluyen el mensaje JSON completo; una fila individual
+por `shard_of(msg_id, COMPARATOR_AMOUNT)` a `comparacion.<id>`. Los limites de Q5 incluyen el mensaje JSON completo; una fila individual
 demasiado grande se descarta con un aviso. Las estadisticas no se descartan: un limite insuficiente detiene el procesamiento.
 
 Cada Text processor manda EOF (y LATE_EOF cuando corresponde) al Average del cliente y a todos los comparadores,
-incluyendo destinos con cero mensajes. Average espera todos los origenes, la igualdad de processed y total y
-todos los mensajes anunciados en sent. Acumula sumas y cantidades, conserva el promedio exacto como
+incluyendo destinos con cero mensajes. Average espera todos los origenes, la cobertura de textos unicos y
+todos los ids de salida anunciados para su destino. Acumula sumas y cantidades, conserva el promedio exacto como
 `FinalAverage(total_words, article_count)` y manda una copia a cada cola durable `promedio_final.<comparador>`.
 Este broadcast usa colas propias por comparador, de manera que el promedio tambien queda disponible antes de que arranque su consumidor.
 
@@ -486,10 +497,7 @@ para seguir atendiendo RabbitMQ. Los candidatos nuevos se comparan directamente 
 La comparacion exacta es `word_count * article_count > total_words`, siempre que article_count sea positivo.
 Sin articulos historicos no hay resultados; un promedio cero con articulos historicos permite los conteos positivos.
 
-El ack de un candidato ocurre despues de escribirlo o publicar sus resultados. El promedio se reconoce en su propia conexion,
-despues de recorrer correctamente el archivo pendiente. Un fallo de disco o publicacion deja sin ack la entrega afectada;
-al repetir trabajo despues de una publicacion parcial, puede repetir resultados. Los archivos pendientes se preservan al apagar el nodo.
-Average y Comparator conservan hasta 1024 IDs de clientes terminados para descartar duplicados recientes; los datos completos del cliente se liberan.
+Los candidatos, promedios y controles se comprometen antes del ACK. Los resultados preparados se guardan en la outbox y se retoman al reiniciar; los datos y controles repetidos no vuelven a contar. Average y Comparator conservan marcas durables de clientes terminados y liberan sus datos cuando sus salidas estan confirmadas.
 
 Cada Comparator manda su EOF con `query=5` cuando tiene el promedio final, termino de vaciar el archivo y completo los
 EOF y conteos de todos los Text processors. En ese EOF, processed y total son cantidades locales de batches de candidatos;

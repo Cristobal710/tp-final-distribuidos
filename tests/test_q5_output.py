@@ -80,7 +80,7 @@ class Q5OutputTest(unittest.TestCase):
         self.assertTrue(all(not queue.messages for queue in self.averages))
 
     def test_eofs_reach_selected_average_and_all_comparators_even_without_data(self):
-        self.output.send_eofs("empty", {}, lambda count, query=None:
+        self.output.send_eofs("empty", {}, lambda count, query=None, name=None:
                               internal.encode_eof("empty", 4, "text_processor_0", 0, 0, count, query))
         shard = partition.shard_of("empty", 2)
         self.assertEqual(self.averages[1 - shard].messages, [])
@@ -90,7 +90,7 @@ class Q5OutputTest(unittest.TestCase):
 
     def test_completion_uses_actual_message_counts_and_supports_late_eof(self):
         sent = self.output.send_batch("c1", 0, [text("old", True, ["a"]), text("new", False, ["b"])])
-        self.output.send_eofs("c1", sent, lambda count, query=None:
+        self.output.send_eofs("c1", sent, lambda count, query=None, name=None:
                               internal.encode_late_eof("c1", 0, "text_processor_0", 1, count, query))
         shard = partition.shard_of("c1", 2)
         self.assertEqual(self.averages[shard].decoded(internal.MsgType.LATE_EOF)[0]["sent"], 1)
