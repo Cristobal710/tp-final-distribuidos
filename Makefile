@@ -12,7 +12,6 @@ init-cache: compose
 
 up: compose
 	COMPOSE_HTTP_TIMEOUT=300 docker compose -f docker-compose.yaml up --build --remove-orphans --detach
-	docker compose -f docker-compose.yaml logs --follow
 .PHONY: up
 
 down:
@@ -119,7 +118,7 @@ test-reduced:
 .PHONY: test-reduced
 
 test-q2-live:
-	python3 -m tests.q2_live.run
+	python3 -m tests.q2_live.run $(Q2_LIVE_ARGS)
 .PHONY: test-q2-live
 
 test-publisher:

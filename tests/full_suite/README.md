@@ -25,8 +25,12 @@ verifican rapidamente la entrega y el comparador, incluyendo duplicados, imagene
 palabras repetidas, filtros de Q2, empates de Q4 y casos de Q5 sin historicos, con promedio cero o igualdad exacta.
 Estos casos pequenos complementan la particion real; no implican que todos aparezcan en sus 2 GB.
 
-`make test-publisher` usa un RabbitMQ aislado para verificar publicaciones despues de inactividad, EOF enviados
-por primera vez, confirmaciones del broker y fallos de enrutamiento sin repetir un broadcast parcial.
+`make test-publisher` usa un RabbitMQ aislado para verificar que los mismos publicadores de cola, control y
+marcadores Q2 sobreviven tres timeouts de heartbeat sin envios, EOF enviados por primera vez, confirmaciones
+del broker y fallos de enrutamiento sin repetir un broadcast parcial. Tambien detiene y reinicia el broker
+en una fase separada para verificar descarte ocioso, errores sin reintento automatico y reapertura perezosa.
+Guarda siempre logs del cliente y broker en `.artifacts/publisher/`; la fase sana falla ante cierres por
+heartbeat, resets o tracebacks inesperados. Los errores de la caida intencional se guardan por separado.
 
 ## Datos y expectativas
 

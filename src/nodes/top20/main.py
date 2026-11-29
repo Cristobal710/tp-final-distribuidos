@@ -14,7 +14,6 @@ RABBITMQ_HOST = os.environ["RABBITMQ_HOST"]
 TOP20_QUEUE_PREFIX = os.environ["TOP20_QUEUE_PREFIX"]
 RESULTS_QUEUE_PREFIX = os.environ["RESULTS_QUEUE_PREFIX"]
 TOP_SIZE = int(os.environ["TOP_SIZE"])
-IDLE_SECONDS = float(os.environ["PUBLISHER_IDLE_SECONDS"])
 DATA_DIR = Path(os.environ["DATA_DIR"])
 
 
@@ -24,7 +23,7 @@ def main():
     top = Top20(
         TOP20_ID,
         lambda: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, f"{TOP20_QUEUE_PREFIX}.{TOP20_ID}"),
-        lambda destination: publisher_of(RABBITMQ_HOST, destination, IDLE_SECONDS),
+        lambda destination: publisher_of(RABBITMQ_HOST, destination),
         RESULTS_QUEUE_PREFIX, WORD_COUNTER_AMOUNT, TOP_SIZE, JsonlRecoveryLog(DATA_DIR / "journal"),
         max_pending_bytes=int(os.environ["OUTBOX_MAX_PENDING_BYTES"]),
         recovered=lambda: heartbeat.set_state(OK),

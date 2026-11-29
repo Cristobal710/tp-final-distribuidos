@@ -32,7 +32,7 @@ def check_classifier(host, prefix, channel):
         env = dict(os.environ, PYTHONPATH=str(root / "src"), CLASSIFIER_ID="0", CLASSIFIER_AMOUNT="1",
                    RABBITMQ_HOST=host, CLASSIFICATION_QUEUE=data, CONTROL_EXCHANGE=exchange,
                    TEXT_QUEUE=text, BIO_QUEUE=bio, RESULTS_QUEUE_PREFIX=results,
-                   PUBLISHER_IDLE_SECONDS="2", HEARTBEAT_PORT="0", DATA_DIR=directory,
+                   HEARTBEAT_PORT="0", DATA_DIR=directory,
                    OUTBOX_MAX_PENDING_BYTES="1024")
 
         def start():
@@ -87,10 +87,6 @@ def check_classifier(host, prefix, channel):
             assert process.wait(timeout=10) == 0
             assert list(JsonlRecoveryLog(directory).recover()) == [("restart-client", None)]
             print("PASS: classifier main, replay without inputs, SIGKILL/restart, redelivery, EOF and terminal cleanup", flush=True)
-        except Exception:
-            output.seek(0)
-            print(output.read().decode(errors="replace"), flush=True)
-            raise
         finally:
             for process in processes:
                 if process.poll() is None:
@@ -101,3 +97,5 @@ def check_classifier(host, prefix, channel):
             for name in (data, text, bio, result_queue, exchange + ".0"):
                 channel.queue_delete(queue=name)
             channel.exchange_delete(exchange=exchange)
+            output.seek(0)
+            print(output.read().decode(errors="replace"), end="", flush=True)

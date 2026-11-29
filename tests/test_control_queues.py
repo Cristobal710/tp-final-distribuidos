@@ -6,8 +6,9 @@ try:
 except ImportError:
     pika = None
 else:
-    from common.middleware import MessageMiddlewareExchangeRabbitMQ, declare_control_queues
-    from common.middleware.middleware import MessageMiddlewareMessageError
+    from common.middleware import (MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ,
+                                   MessageMiddlewareMarkerRabbitMQ, declare_control_queues)
+    from common.middleware.middleware import MessageMiddlewareMessageError, MessageMiddlewareDisconnectedError
 
 
 @unittest.skipIf(pika is None, "requires the nodes' pika dependency")
@@ -53,6 +54,23 @@ class ControlQueuesTest(unittest.TestCase):
         kwargs = self.channel.basic_publish.call_args.kwargs
         self.assertTrue(kwargs["mandatory"])
         self.assertEqual(kwargs["properties"].delivery_mode, pika.DeliveryMode.Persistent.value)
+
+    def test_queue_exchange_and_marker_publishers_service_connection_events(self):
+        for factory in (lambda: MessageMiddlewareQueueRabbitMQ("host", "data"),
+                        lambda: MessageMiddlewareExchangeRabbitMQ("host", "control", ["control.1"]),
+                        lambda: MessageMiddlewareMarkerRabbitMQ("host", 0)):
+            with self.subTest(factory=factory):
+                publisher = factory()
+                self.connection.process_data_events.reset_mock()
+                publisher.process_events(time_limit=0.2)
+                self.connection.process_data_events.assert_called_once_with(time_limit=0.2)
+                self.connection.process_data_events.side_effect = pika.exceptions.AMQPConnectionError("lost")
+                with self.assertRaises(MessageMiddlewareDisconnectedError):
+                    publisher.process_events()
+                self.connection.process_data_events.side_effect = None
+                publisher.close()
+                with self.assertRaises(MessageMiddlewareDisconnectedError):
+                    publisher.process_events()
 
 
 if __name__ == "__main__":

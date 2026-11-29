@@ -1,40 +1,129 @@
-import time
+import queue
+import threading
+from dataclasses import dataclass, field
 
 
-# Publicador que abre su conexion recien cuando la necesita y la renueva si estuvo mucho tiempo sin usarse.
-# Un publicador ocioso puede perder su conexion por falta de heartbeats.
+_STOP = object()
+_POLL_SECONDS = 0.1
+
+
+@dataclass
+class _Request:
+    message: object
+    done: threading.Event = field(default_factory=threading.Event)
+    error: BaseException | None = None
+
+
+# Un unico hilo crea, usa y cierra la conexion; tambien atiende sus heartbeats cuando no hay envios.
 class ReconnectingPublisher:
 
-    def __init__(self, open_publisher, idle_seconds: float = 30.0, clock=time.monotonic):
+    def __init__(self, open_publisher):
         self._open = open_publisher
-        self._idle_seconds = idle_seconds
-        self._clock = clock
-        self._publisher = None
-        self._last_used = None
+        self._operations = threading.Lock()
+        self._owner = None
+        self._requests = None
 
-    # Envia los mensajes, crea una conexion nueva cada idle_seconds o mas al enviar un mensaje. 
-    # Si falla el envio, el mensaje puede haber llegado al broker, ahora esperamos que el broker confirme el envio.
+    # Espera la confirmacion del broker. Un envio incierto nunca se repite automaticamente.
     def send(self, message):
-        if self._publisher is not None and self._clock() - self._last_used >= self._idle_seconds:
-            self._discard()
-        if self._publisher is None:
-            self._publisher = self._open()
-        try:
-            self._publisher.send(message)
-        except Exception:
-            self._discard()
-            raise
-        self._last_used = self._clock()
+        with self._operations:
+            if self._owner is None or not self._owner.is_alive():
+                self._requests = queue.Queue(maxsize=1)
+                self._owner = threading.Thread(
+                    target=self._run, args=(self._requests,), name="publisher-owner")
+                try:
+                    self._owner.start()
+                except BaseException:
+                    self._owner = None
+                    self._requests = None
+                    raise
+            request = _Request(message)
+            self._submit(request)
+            self._wait(request)
 
-    # Cierra la conexion si esta abierta.
+    # Espera el envio activo, cierra en el hilo propietario y lo termina. Puede volver a usarse despues.
     def close(self):
-        self._discard()
+        with self._operations:
+            if self._owner is None:
+                return
+            if self._owner.is_alive():
+                try:
+                    self._submit(_Request(_STOP))
+                except RuntimeError:
+                    if self._owner.is_alive():
+                        raise
+            # Si se interrumpe la entrega de STOP, conservar las referencias permite reintentar close().
+            self._owner.join()
+            self._owner = None
+            self._requests = None
 
-    # Cierra la conexion actual sin importar si ya estaba rota.
-    def _discard(self):
-        if self._publisher is not None:
+    def _submit(self, request):
+        # Un llamador interrumpido puede haber dejado una solicitud aceptada en la cola.
+        while self._owner.is_alive():
             try:
-                self._publisher.close()
+                self._requests.put(request, timeout=_POLL_SECONDS)
+                return
+            except queue.Full:
+                continue
+        raise RuntimeError("El hilo del publicador termino antes de aceptar el envio")
+
+    def _wait(self, request):
+        while not request.done.wait(_POLL_SECONDS):
+            if not self._owner.is_alive() and not request.done.is_set():
+                raise RuntimeError("El hilo del publicador termino sin completar el envio")
+        if request.error is not None:
+            raise request.error
+
+    def _run(self, requests):
+        publisher = None
+        request = None
+        failure = None
+        try:
+            while True:
+                try:
+                    request = requests.get(timeout=_POLL_SECONDS)
+                except queue.Empty:
+                    if publisher is not None:
+                        try:
+                            publisher.process_events()
+                        except Exception:
+                            old, publisher = publisher, None
+                            self._discard(old)
+                    continue
+                if request.message is _STOP:
+                    break
+                try:
+                    if publisher is None:
+                        publisher = self._open()
+                    publisher.send(request.message)
+                except Exception as error:
+                    request.error = error
+                    old, publisher = publisher, None
+                    self._discard(old)
+                request.done.set()
+                request = None
+        except BaseException as error:
+            failure = error
+        finally:
+            try:
+                self._discard(publisher)
+            except BaseException as error:
+                failure = failure or error
+            if request is not None:
+                request.error = request.error or failure
+                request.done.set()
+            # Tambien cubre una solicitud aceptada justo cuando el propietario estaba terminando.
+            while True:
+                try:
+                    pending = requests.get_nowait()
+                except queue.Empty:
+                    break
+                pending.error = failure or RuntimeError("El hilo del publicador termino")
+                pending.done.set()
+
+    @staticmethod
+    def _discard(publisher):
+        if publisher is not None:
+            try:
+                publisher.close()
             except Exception:
                 pass
-        self._publisher = None

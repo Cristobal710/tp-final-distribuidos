@@ -23,11 +23,10 @@ def main():
     heartbeat.start()
     try:
         host, exchange = os.environ["RABBITMQ_HOST"], os.environ["CONTROL_EXCHANGE"]
-        idle_seconds = float(os.environ["PUBLISHER_IDLE_SECONDS"])
         declare_control_queues(host, exchange, filter_amount)
 
         def publisher(queue):
-            return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, queue), idle_seconds)
+            return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, queue))
 
         worker = FilterBiography(
             filter_id, lambda: MessageMiddlewareQueueRabbitMQ(host, os.environ["BIO_QUEUE"]),

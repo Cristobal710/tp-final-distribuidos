@@ -45,6 +45,11 @@ class MessageMiddleware(ABC):
     def send(self, message):
         pass
 
+    # Atiende heartbeats y eventos de una conexion ociosa, desde su hilo propietario.
+    @abstractmethod
+    def process_events(self, time_limit=0):
+        pass
+
     # Se desconecta de la cola o exchange al que estaba conectado.
     # Si ocurre un error interno que no puede resolverse eleva MessageMiddlewareCloseError.
     @abstractmethod

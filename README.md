@@ -6,7 +6,7 @@ Sistema distribuido que analiza los artículos en inglés y francés del dataset
 
 Cada nodo de caché verifica el volumen compartido `.state/q2_cache` al arrancar: reutiliza un directorio inicializado y prepara uno vacío automáticamente bajo el lock compartido. Esto cubre `make up`, `make run`, `make run-subsets`, Docker Compose y reinicios, sin ejecutar `make init-cache` por separado. El montaje sigue siendo obligatorio; un marcador inválido o un directorio con datos sin marcador produce un error. Desplegar esta versión entre ejecuciones, con journals nuevos para el protocolo Q2 v2 y conservando el estado anterior.
 
-`make up`: inicia los contenedores y sigue los logs de todos en un solo flujo de salida.
+`make up`: inicia los contenedores en segundo plano y termina. Para seguir los logs, usar `make logs`.
 
 `make down`: detiene los contenedores y libera los recursos asociados.
 
@@ -19,6 +19,15 @@ Cada nodo de caché verifica el volumen compartido `.state/q2_cache` al arrancar
 
 `make test-q2-live`: ejecuta Q2 con los dos subsets y descargas HTTP reales; repite la entrada con la cache
 cargada y exige los bytes de la instantanea de cache sin nuevos pedidos HTTP. Guarda los informes en `.artifacts/q2-live/`.
+
+Para intentar 100 imágenes distintas con caché fría:
+`make test-q2-live Q2_LIVE_ARGS="--images 100 --timeout 1800"`.
+Toma las URLs de `expected/q2.csv.gz` y construye biografías sintéticas que recorren el pipeline Q2;
+se puede elegir otro CSV con columnas `name,url,image_url` usando `--image-source ruta.csv`.
+Son 100 candidatos en total entre los dos clientes. El test falla si falta alguna imagen y conserva
+los estados HTTP, la primera respuesta 403 y la cantidad de respuestas HTTP 200 anteriores en `report.json`.
+Ese contador mide respuestas HTTP, no descargas completas, y un 403 por sí solo no demuestra un límite de tasa.
+La fase con caché caliente exige cero pedidos HTTP nuevos.
 
 `make test-q2-recovery`: verifica recuperacion de Q2 con SIGKILL, procesos reales, RabbitMQ aislado y HTTP local.
 
@@ -191,7 +200,7 @@ src/
       internal.py         mensajes entre nodos
       articles.py         formato de los batches de articulos
     publisher/
-      reconnecting_publisher.py  publicador que abre la conexion al usarla y la renueva si estuvo ociosa
+      reconnecting_publisher.py  publicador con conexion persistente y heartbeats atendidos por su hilo propietario
     safe_socket/
       safe_socket.py      lectura y escritura completas sobre sockets
     storage/
@@ -257,7 +266,6 @@ docker-compose.subsets.yaml  agrega client_1 y hace que cada cliente mande su su
 | `Q2_SPOOL_DIR` | Staging a disco de imágenes y salidas pendientes | `/data/q2_spool` |
 | `GATEWAY_MAX_IMAGE_SENDERS` | Emisores concurrentes al cliente | `2` |
 | `COMPARATOR_AMOUNT` | Origenes esperados para Q5 | `1` |
-| `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar la conexion a clasificacion | `30` |
 
 ### Clasificador
 
@@ -271,12 +279,20 @@ docker-compose.subsets.yaml  agrega client_1 y hace que cada cliente mande su su
 | `TEXT_QUEUE` | Cola de los textos (Q3, Q4 y Q5) | `texto` |
 | `BIO_QUEUE` | Cola de los artículos hasta 2020 (Q2) | `bio` |
 | `RESULTS_QUEUE_PREFIX` | Prefijo de las colas de resultados, a las que se les agrega `.<gateway_id>` | `resultados` |
-| `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar conexiones de salida, incluido control | `30` |
 
-Los publicadores abren la conexion al primer envio y la renuevan despues de inactividad. RabbitMQ confirma cada
+Los publicadores arrancan su hilo propietario y abren la conexion al primer envio. Ese hilo realiza todas las
+operaciones de Pika y atiende sus eventos cada 100 ms mientras no hay envios, conservando la conexion entre
+batches. Las conexiones se cierran ante fallos o al llamar a `close()`, que espera el envio activo y termina
+el hilo; un envio posterior puede abrir otro. Un fallo detectado en reposo se limpia y la siguiente
+publicacion abre una conexion nueva. Cada publicador usado agrega un hilo y, mientras esta conectado, una
+conexion; los publicadores que nunca se usan no crean ninguno. RabbitMQ confirma cada
 publicacion y el enrutamiento es obligatorio. Un fallo de confirmacion o enrutamiento se propaga sin reintentar
 automaticamente el mensaje: un broadcast parcial podria haber entregado algunos EOF. `make test-publisher`
-verifica este comportamiento contra un broker real.
+verifica este comportamiento contra un broker real, incluyendo heartbeats durante inactividad y recuperacion
+tras detener el broker. Los logs del cliente y del broker, incluso en pruebas exitosas, quedan en
+`.artifacts/publisher/`. Se mantienen los timeouts de conexion, socket y bloqueo del middleware; una espera
+interrumpida no autoriza repetir un envio que podria haberse confirmado. Este mecanismo atiende los
+heartbeats de publicadores; los callbacks largos de consumidores requieren su propio tratamiento.
 
 ### Filter biography
 
@@ -293,7 +309,6 @@ verifica este comportamiento contra un broker real.
 | `OUTBOX_MAX_PENDING_BYTES` | Limite blando de salidas pendientes mas una transaccion | `67108864` |
 | `MAX_BATCH_ROWS` | Maximo de pedidos por mensaje | `200` |
 | `MAX_BATCH_BYTES` | Maximo de bytes del mensaje completo | `1048576` |
-| `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar una conexion de salida | `30` |
 
 ### Image downloader y caché Q2
 
@@ -319,7 +334,6 @@ verifica este comportamiento contra un broker real.
 | `CACHE_REQUIRE_MOUNT` | Rechazar una ruta que no sea el montaje esperado | `1` |
 | `CACHE_ELECTION_PORT` | Puerto de Bully, separado del heartbeat 9000 | `9001` |
 | `CACHE_MAX_TRANSFERS` / `CACHE_MAX_PENDING_COMMANDS` | Transferencias y trabajo admitido acotados | `2` / `64` |
-| `PUBLISHER_IDLE_SECONDS` | Renovación de conexiones ociosas | `30` |
 
 La política Wikimedia es fija: cinco intentos totales y esperas de 15, 30, 45 y 60 segundos. Los reintentos de caché, TCP y publicación no consumen ese presupuesto. No hay límite de tamaño total de imagen; las cotas se aplican a buffers, metadatos y concurrencia.
 
@@ -341,7 +355,6 @@ La política Wikimedia es fija: cinco intentos totales y esperas de 15, 30, 45 y
 | `COMPARISON_QUEUE_PREFIX` | Prefijo de las colas de candidatos de Q5 por comparador | `comparacion` |
 | `MAX_BATCH_ROWS` | Máximo de filas por mensaje de palabras | `2000` |
 | `MAX_BATCH_BYTES` | Máximo de bytes por mensaje de palabras | `1048576` |
-| `PUBLISHER_IDLE_SECONDS` | Segundos sin usar una conexion de salida antes de renovarla | `30` |
 
 ### Contador de palabras
 
@@ -360,7 +373,6 @@ La política Wikimedia es fija: cinco intentos totales y esperas de 15, 30, 45 y
 | `TOP_SIZE` | Cantidad de palabras de su top local | `20` |
 | `MAX_BATCH_ROWS` | Máximo de filas por mensaje | `2000` |
 | `MAX_BATCH_BYTES` | Máximo de bytes por mensaje | `1048576` |
-| `PUBLISHER_IDLE_SECONDS` | Segundos sin usar una conexion de salida antes de renovarla | `30` |
 
 ### Join Q3
 
@@ -374,7 +386,6 @@ La política Wikimedia es fija: cinco intentos totales y esperas de 15, 30, 45 y
 | `DATA_DIR` | Directorio donde guarda un archivo por cliente | `/data` |
 | `MAX_BATCH_ROWS` | Máximo de filas por mensaje de resultados | `2000` |
 | `MAX_BATCH_BYTES` | Máximo de bytes por mensaje de resultados | `1048576` |
-| `PUBLISHER_IDLE_SECONDS` | Segundos sin usar una conexion de salida antes de renovarla | `30` |
 
 ### Top 20 final
 
@@ -386,7 +397,6 @@ La política Wikimedia es fija: cinco intentos totales y esperas de 15, 30, 45 y
 | `TOP20_QUEUE_PREFIX` | Prefijo de su cola, a la que se le agrega `.<TOP20_ID>` | `top20` |
 | `RESULTS_QUEUE_PREFIX` | Prefijo de las colas de resultados | `resultados` |
 | `TOP_SIZE` | Cantidad de palabras del resultado de Q4 | `20` |
-| `PUBLISHER_IDLE_SECONDS` | Segundos sin usar una conexion de salida antes de renovarla | `30` |
 
 ### Average (Q5)
 
@@ -399,7 +409,6 @@ La política Wikimedia es fija: cinco intentos totales y esperas de 15, 30, 45 y
 | `RABBITMQ_HOST` | Host de RabbitMQ | `rabbitmq` |
 | `AVERAGE_QUEUE_PREFIX` | Prefijo de su cola de estadisticas | `promedio` |
 | `FINAL_AVERAGE_QUEUE_PREFIX` | Prefijo de las colas durables por comparador para el promedio final | `promedio_final` |
-| `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar una conexion de salida | `30` |
 
 ### Comparator (Q5)
 
@@ -416,7 +425,6 @@ La política Wikimedia es fija: cinco intentos totales y esperas de 15, 30, 45 y
 | `MAX_BATCH_ROWS` | Maximo de filas por resultado | `2000` |
 | `MAX_BATCH_BYTES` | Maximo de bytes del mensaje completo de resultados | `1048576` |
 | `DRAIN_BATCH_ROWS` | Maximo de candidatos leidos por paso al recorrer un archivo | `1000` |
-| `PUBLISHER_IDLE_SECONDS` | Tiempo ocioso antes de renovar una conexion de salida | `30` |
 
 ## Q2
 

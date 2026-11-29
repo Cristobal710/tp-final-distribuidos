@@ -202,6 +202,19 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
                 f"Error enviando un mensaje a la cola '{self._queue_name}': {e}"
             ) from e
 
+    def process_events(self, time_limit=0):
+        self._assert_connected()
+        try:
+            self._connection.process_data_events(time_limit=time_limit)
+        except pika.exceptions.AMQPConnectionError as e:
+            raise MessageMiddlewareDisconnectedError(
+                f"Se perdió la conexión con el middleware al atender eventos: {e}"
+            ) from e
+        except pika.exceptions.AMQPError as e:
+            raise MessageMiddlewareMessageError(
+                f"Error atendiendo eventos de la cola '{self._queue_name}': {e}"
+            ) from e
+
     # Cierra la conexion con RabbitMQ.
     def close(self):
         if self._connection is None:
@@ -371,6 +384,19 @@ class MessageMiddlewareExchangeRabbitMQ(MessageMiddlewareExchange):
     def run_in_consumer_thread(self, callback):
         self._assert_connected()
         self._connection.add_callback_threadsafe(callback)
+
+    def process_events(self, time_limit=0):
+        self._assert_connected()
+        try:
+            self._connection.process_data_events(time_limit=time_limit)
+        except pika.exceptions.AMQPConnectionError as e:
+            raise MessageMiddlewareDisconnectedError(
+                f"Se perdió la conexión con el middleware al atender eventos: {e}"
+            ) from e
+        except pika.exceptions.AMQPError as e:
+            raise MessageMiddlewareMessageError(
+                f"Error atendiendo eventos del exchange '{self._exchange_name}': {e}"
+            ) from e
 
     # Cierra la conexion con RabbitMQ.
     def close(self):

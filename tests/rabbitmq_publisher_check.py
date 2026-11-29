@@ -1,12 +1,15 @@
 """Opt-in regression against a real broker: python3 -m tests.rabbitmq_publisher_check."""
 import os
+from pathlib import Path
+import threading
 import time
 import uuid
 
 import pika
 
-from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ, declare_control_queues
-from common.middleware.middleware import MessageMiddlewareMessageError
+from common.middleware import (MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ,
+                               MessageMiddlewareMarkerRabbitMQ, declare_control_queues)
+from common.middleware.middleware import MessageMiddlewareMessageError, MessageMiddlewareDisconnectedError
 from common.publisher import ReconnectingPublisher
 from tests.rabbitmq_classifier_check import check_classifier
 
@@ -63,8 +66,66 @@ def check_durable_control(host, prefix):
         admin.close()
 
 
+def check_broker_loss(host, directory):
+    directory = Path(directory)
+    queue = "publisher-recovery-" + uuid.uuid4().hex
+    opened, discarded = [], threading.Event()
+
+    def open_queue():
+        opened.append(threading.get_ident())
+        connection = MessageMiddlewareQueueRabbitMQ(host, queue, heartbeat=6)
+        original_close = connection.close
+
+        def close():
+            try:
+                original_close()
+            finally:
+                discarded.set()
+
+        connection.close = close
+        return connection
+
+    publisher = ReconnectingPublisher(open_queue)
+    try:
+        publisher.send(b"before outage")
+        (directory / "ready").touch()
+        assert discarded.wait(45), "Owner did not detect broker loss while idle"
+        assert len(opened) == 1, "Owner reconnected before another send"
+        try:
+            publisher.send(b"must not replay")
+        except MessageMiddlewareDisconnectedError:
+            pass
+        else:
+            raise AssertionError("Publication succeeded while broker was stopped")
+        assert len(opened) == 2, "Failed publication was retried"
+        (directory / "disconnected").touch()
+        deadline = time.monotonic() + 120
+        while not (directory / "resume").exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Runner did not restart broker")
+            time.sleep(0.1)
+        publisher.send(b"after outage")
+        assert len(opened) == 3, opened
+        admin = pika.BlockingConnection(pika.ConnectionParameters(host=host))
+        try:
+            channel = admin.channel()
+            actual = [channel.basic_get(queue=queue, auto_ack=True)[2] for _ in range(2)]
+            assert actual == [b"before outage", b"after outage"], actual
+            assert channel.basic_get(queue=queue, auto_ack=True)[0] is None
+            channel.queue_delete(queue=queue)
+        finally:
+            admin.close()
+        print("PASS: idle broker loss, no eager reconnect or replay, and lazy recovery", flush=True)
+    finally:
+        owner = publisher._owner
+        publisher.close()
+        assert owner is None or not owner.is_alive(), "Recovery publisher owner leaked"
+
+
 def main():
     host = os.environ.get("RABBITMQ_TEST_HOST", "rabbitmq")
+    if directory := os.environ.get("PUBLISHER_FAILURE_DIR"):
+        return check_broker_loss(host, directory)
     prefix = "publisher-regression-" + uuid.uuid4().hex
     exchange, queue = prefix + "-control", prefix + "-data"
     routes = [prefix + "-0", prefix + "-1"]
@@ -77,27 +138,39 @@ def main():
         channel.queue_bind(queue=route, exchange=exchange, routing_key=route)
     connection.close()
     opened = []
+    marker_exchange = prefix + "-markers"
+    marker_results, marker_cache = prefix + "-marker-results", prefix + "-marker-cache"
+    marker_queues = [marker_results + ".0", marker_cache]
 
     def open_queue():
         opened.append("data")
-        return MessageMiddlewareQueueRabbitMQ(host, queue, heartbeat=4)
+        return MessageMiddlewareQueueRabbitMQ(host, queue, heartbeat=6)
 
     def open_control():
         opened.append("control")
-        return MessageMiddlewareExchangeRabbitMQ(host, exchange, routes, heartbeat=4)
+        return MessageMiddlewareExchangeRabbitMQ(host, exchange, routes, heartbeat=6)
 
-    data = ReconnectingPublisher(open_queue, idle_seconds=2)
-    control = ReconnectingPublisher(open_control, idle_seconds=2)
-    eof_only = ReconnectingPublisher(open_control, idle_seconds=2)
+    def open_marker():
+        opened.append("marker")
+        return MessageMiddlewareMarkerRabbitMQ(host, 0, exchange_name=marker_exchange,
+                                              results_prefix=marker_results, cache_queue=marker_cache, heartbeat=6)
+
+    data = ReconnectingPublisher(open_queue)
+    control = ReconnectingPublisher(open_control)
+    eof_only = ReconnectingPublisher(open_control)
+    marker = ReconnectingPublisher(open_marker)
     try:
         data.send(b"article")
         control.send(b"first")
-        print("Waiting beyond the negotiated heartbeat timeout...", flush=True)
-        time.sleep(12)
+        marker.send(b"first marker")
+        assert eof_only._owner is None, "Unused wrapper started an owner"
+        print("Keeping queue/control/marker connections idle for three heartbeat timeouts...", flush=True)
+        time.sleep(20)
         data.send(b"EOF")
         control.send(b"EOF")
         eof_only.send(b"first publication after idle")
-        assert opened.count("data") == 2 and opened.count("control") == 3, opened
+        marker.send(b"last marker")
+        assert opened.count("data") == 1 and opened.count("control") == 2 and opened.count("marker") == 1, opened
         connection = pika.BlockingConnection(pika.ConnectionParameters(host=host))
         channel = connection.channel()
         for name in [queue, *routes]:
@@ -109,9 +182,13 @@ def main():
                 actual.append(body)
             expected = [b"article", b"EOF"] if name == queue else [b"first", b"EOF", b"first publication after idle"]
             assert actual == expected, (name, actual)
+        for name in marker_queues:
+            actual = [channel.basic_get(queue=name, auto_ack=True)[2] for _ in range(2)]
+            assert actual == [b"first marker", b"last marker"], (name, actual)
+            assert channel.basic_get(queue=name, auto_ack=True)[0] is None
         # A partial broadcast must fail without replaying its already confirmed first route.
         partial = ReconnectingPublisher(lambda: MessageMiddlewareExchangeRabbitMQ(
-            host, exchange, [routes[0], prefix + "-missing"], heartbeat=4), idle_seconds=2)
+            host, exchange, [routes[0], prefix + "-missing"], heartbeat=6))
         try:
             try:
                 partial.send(b"partial")
@@ -123,18 +200,21 @@ def main():
             assert channel.basic_get(queue=routes[0], auto_ack=True)[0] is None, "Partial broadcast was replayed"
         finally:
             partial.close()
-        print("PASS: idle queue/control publishers, lazy EOF, broker confirms, and no partial-broadcast replay", flush=True)
+        print("PASS: healthy queue/control/marker reuse, lazy EOF, confirms, and no partial-broadcast replay", flush=True)
         check_durable_control(host, prefix)
         check_classifier(host, prefix, channel)
     finally:
-        for publisher in (data, control, eof_only):
+        for publisher in (data, control, eof_only, marker):
+            owner = publisher._owner
             publisher.close()
+            assert owner is None or not owner.is_alive(), "Publisher owner leaked"
         if connection.is_closed:
             connection = pika.BlockingConnection(pika.ConnectionParameters(host=host))
             channel = connection.channel()
-        for name in [queue, *routes]:
+        for name in [queue, *routes, *marker_queues]:
             channel.queue_delete(queue=name)
         channel.exchange_delete(exchange=exchange)
+        channel.exchange_delete(exchange=marker_exchange)
         connection.close()
 
 

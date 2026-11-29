@@ -34,15 +34,12 @@ def main():
     host = os.environ["RABBITMQ_HOST"]
     average_prefix = os.environ["AVERAGE_QUEUE_PREFIX"]
     final_prefix = os.environ["FINAL_AVERAGE_QUEUE_PREFIX"]
-    idle_seconds = float(os.environ["PUBLISHER_IDLE_SECONDS"])
     connections = []
     try:
         input_queue = MessageMiddlewareQueueRabbitMQ(host, f"{average_prefix}.{average_id}")
         connections.append(input_queue)
         outputs = [
-            ReconnectingPublisher(
-                lambda target=target: MessageMiddlewareQueueRabbitMQ(host, f"{final_prefix}.{target}"), idle_seconds,
-            )
+            ReconnectingPublisher(lambda target=target: MessageMiddlewareQueueRabbitMQ(host, f"{final_prefix}.{target}"))
             for target in range(comparator_amount)
         ]
         worker = Average(average_id, input_queue, outputs, processor_amount,

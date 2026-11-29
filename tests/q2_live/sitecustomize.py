@@ -21,14 +21,15 @@ def traced_urlopen(request, *args, **kwargs):
     try:
         response = original(request, *args, **kwargs)
     except urllib.error.HTTPError as error:
-        record({'event': 'error', 'url': url, 'status': error.code, 'reason': str(error.reason),
+        record({'event': 'error', 'url': url, 'monotonic': time.monotonic(),
+                'status': error.code, 'reason': str(error.reason),
                 'retry_after': error.headers.get('Retry-After') if error.headers else None,
                 'body': error.read(1024).decode('utf-8', errors='replace')})
         raise
     except Exception as error:
-        record({'event': 'error', 'url': url, 'status': None, 'reason': str(error)})
+        record({'event': 'error', 'url': url, 'monotonic': time.monotonic(), 'status': None, 'reason': str(error)})
         raise
-    record({'event': 'response', 'url': url, 'status': response.status,
+    record({'event': 'response', 'url': url, 'monotonic': time.monotonic(), 'status': response.status,
             'content_type': response.headers.get('Content-Type'),
             'content_length': response.headers.get('Content-Length')})
     return response

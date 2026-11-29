@@ -17,10 +17,7 @@ RESULTS_QUEUE_PREFIX = os.environ["RESULTS_QUEUE_PREFIX"]
 
 
 def open_classification_queue():
-    return ReconnectingPublisher(
-        lambda: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, CLASSIFICATION_QUEUE),
-        float(os.environ.get("PUBLISHER_IDLE_SECONDS", "30")),
-    )
+    return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, CLASSIFICATION_QUEUE))
 
 
 def main():

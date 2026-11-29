@@ -22,7 +22,6 @@ WORD_COUNTER_BUCKETS = int(os.environ["WORD_COUNTER_BUCKETS"])
 TOP_SIZE = int(os.environ["TOP_SIZE"])
 MAX_BATCH_ROWS = int(os.environ["MAX_BATCH_ROWS"])
 MAX_BATCH_BYTES = int(os.environ["MAX_BATCH_BYTES"])
-IDLE_SECONDS = float(os.environ["PUBLISHER_IDLE_SECONDS"])
 
 
 # Levanta el contador de palabras de un shard, que recupera su estado del journal antes de consumir, y lo apaga limpio
@@ -36,7 +35,7 @@ def main():
     counter = WordCounter(
         WORD_COUNTER_ID,
         lambda: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, f"{WORDS_QUEUE_PREFIX}.{WORD_COUNTER_ID}"),
-        lambda destination: publisher_of(RABBITMQ_HOST, destination, IDLE_SECONDS),
+        lambda destination: publisher_of(RABBITMQ_HOST, destination),
         buckets, JOIN_Q3_QUEUE_PREFIX, JOIN_Q3_AMOUNT, TOP20_QUEUE_PREFIX, TOP20_AMOUNT, TEXT_PROCESSOR_AMOUNT,
         TOP_SIZE, MAX_BATCH_ROWS, MAX_BATCH_BYTES, JsonlRecoveryLog(DATA_DIR / "journal"),
         PayloadStore(DATA_DIR / "payloads"),

@@ -1,6 +1,8 @@
 import os
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
 from common import partition
 from common.batching import chunk_rows
@@ -155,77 +157,334 @@ class UpstreamTrackerTest(unittest.TestCase):
 
 class FakePublisher:
 
-    def __init__(self, fail_times=0):
+    def __init__(self, failure=None):
         self.sent = []
         self.closed = False
-        self.fail_times = fail_times
+        self.failure = failure
+        self.service_error = None
+        self.operations = [("open", threading.get_ident())]
+        self.serviced = threading.Event()
+        self.closed_event = threading.Event()
+        self.send_started = threading.Event()
+        self.release_send = None
 
     def send(self, message):
-        if self.fail_times:
-            self.fail_times -= 1
-            raise ConnectionError("conexion cerrada")
+        self.operations.append(("send", threading.get_ident()))
+        self.send_started.set()
+        if self.release_send is not None and not self.release_send.wait(5):
+            raise AssertionError("Test did not release publication")
+        if self.failure is not None:
+            raise self.failure
         self.sent.append(message)
 
+    def process_events(self):
+        self.operations.append(("events", threading.get_ident()))
+        self.serviced.set()
+        if self.service_error is not None:
+            raise self.service_error
+
     def close(self):
+        self.operations.append(("close", threading.get_ident()))
         self.closed = True
+        self.closed_event.set()
 
 
 class ReconnectingPublisherTest(unittest.TestCase):
 
     def setUp(self):
-        self.now = 0
         self.opened = []
+        self.fail_next = None
 
     def open_publisher(self):
         publisher = FakePublisher(self.fail_next)
-        self.fail_next = 0
+        self.fail_next = None
         self.opened.append(publisher)
         return publisher
 
-    fail_next = 0
-
-    def make(self):
-        return ReconnectingPublisher(self.open_publisher, 30, lambda: self.now)
+    def make(self, factory=None):
+        publisher = ReconnectingPublisher(factory or self.open_publisher)
+        self.addCleanup(publisher.close)
+        return publisher
 
     def test_opens_lazily_and_reuses_the_connection(self):
         publisher = self.make()
         self.assertEqual(self.opened, [])
+        self.assertIsNone(publisher._owner)
         publisher.send(b"1")
-        self.now = 10
         publisher.send(b"2")
         self.assertEqual(len(self.opened), 1)
         self.assertEqual(self.opened[0].sent, [b"1", b"2"])
 
-    def test_renews_the_connection_after_being_idle(self):
+    def test_services_idle_connection_and_keeps_it_for_the_next_batch(self):
+        publisher = self.make()
+        publisher.send(b"first batch")
+        self.assertTrue(self.opened[0].serviced.wait(2))
+        publisher.send(b"next batch")
+        self.assertEqual(len(self.opened), 1)
+        self.assertFalse(self.opened[0].closed)
+        self.assertEqual(self.opened[0].sent, [b"first batch", b"next batch"])
+
+    def test_all_connection_operations_stay_on_the_owner_thread(self):
         publisher = self.make()
         publisher.send(b"1")
-        self.now = 31
-        publisher.send(b"2")
-        self.assertEqual(len(self.opened), 2)
-        self.assertTrue(self.opened[0].closed)
-        self.assertEqual(self.opened[1].sent, [b"2"])
+        self.assertTrue(self.opened[0].serviced.wait(2))
+        owner = publisher._owner
+        publisher.close()
+        self.assertFalse(owner.is_alive())
+        self.assertEqual({thread for _, thread in self.opened[0].operations}, {owner.ident})
+        self.assertNotEqual(owner.ident, threading.get_ident())
+        self.assertEqual({operation for operation, _ in self.opened[0].operations},
+                         {"open", "send", "events", "close"})
 
     def test_uncertain_publication_is_not_retried(self):
         publisher = self.make()
         publisher.send(b"1")
-        self.opened[0].fail_times = 1
-        with self.assertRaises(ConnectionError):
+        error = ConnectionError("publication may have reached broker")
+        self.opened[0].failure = error
+        with self.assertRaises(ConnectionError) as caught:
             publisher.send(b"2")
+        self.assertIs(caught.exception, error)
+        self.assertEqual(len(self.opened), 1)
+        self.assertEqual(self.opened[0].sent, [b"1"])
+        self.assertTrue(self.opened[0].closed)
+        publisher.send(b"3")
+        self.assertEqual(len(self.opened), 2)
+        self.assertEqual(self.opened[1].sent, [b"3"])
+
+    def test_initial_publication_failure_propagates(self):
+        error = TimeoutError("confirmation timed out")
+        self.fail_next = error
+        publisher = self.make()
+        with self.assertRaises(TimeoutError) as caught:
+            publisher.send(b"1")
+        self.assertIs(caught.exception, error)
         self.assertEqual(len(self.opened), 1)
         self.assertTrue(self.opened[0].closed)
 
-    def test_initial_publication_failure_propagates(self):
-        self.fail_next = 1
-        publisher = ReconnectingPublisher(lambda: FakePublisher(1), 30, lambda: self.now)
-        with self.assertRaises(ConnectionError):
-            publisher.send(b"1")
+    def test_open_failure_propagates_without_retry(self):
+        attempts = []
+        error = ConnectionError("broker unavailable")
 
-    def test_close_is_idempotent(self):
+        def fail():
+            attempts.append(threading.get_ident())
+            raise error
+
+        publisher = self.make(fail)
+        with self.assertRaises(ConnectionError) as caught:
+            publisher.send(b"1")
+        self.assertIs(caught.exception, error)
+        self.assertEqual(len(attempts), 1)
+
+    def test_owner_start_failure_leaves_wrapper_closable_and_reusable(self):
+        publisher = self.make()
+        error = RuntimeError("cannot start new thread")
+        with patch.object(threading.Thread, "start", side_effect=error):
+            with self.assertRaises(RuntimeError) as caught:
+                publisher.send(b"1")
+        self.assertIs(caught.exception, error)
+        self.assertIsNone(publisher._owner)
+        publisher.close()
+        publisher.send(b"2")
+        self.assertEqual(self.opened[0].sent, [b"2"])
+
+    def test_close_drains_request_left_by_an_interrupted_caller(self):
+        from common.publisher.reconnecting_publisher import _Request, _STOP
+
+        release_owner = threading.Event()
+
+        class DelayedPublisher(ReconnectingPublisher):
+            def _run(self, requests):
+                if not release_owner.wait(5):
+                    raise AssertionError("Test did not release owner")
+                super()._run(requests)
+
+        publisher = DelayedPublisher(self.open_publisher)
+        self.addCleanup(publisher.close)
+        with patch.object(publisher, "_wait", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                publisher.send(b"accepted before interruption")
+        failures, closing = [], threading.Event()
+        requests = publisher._requests
+        owner = publisher._owner
+
+        def close():
+            closing.set()
+            try:
+                publisher.close()
+            except BaseException as error:
+                failures.append(error)
+
+        closer = threading.Thread(target=close)
+        closer.start()
+        try:
+            self.assertTrue(closing.wait(2))
+        finally:
+            release_owner.set()
+            closer.join(2)
+            if closer.is_alive():
+                # Rescue cleanup if a regression failed to enqueue the stop behind the pending request.
+                requests.put(_Request(_STOP), timeout=2)
+                closer.join(2)
+        self.assertFalse(closer.is_alive())
+        self.assertFalse(owner.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(self.opened[0].sent, [b"accepted before interruption"])
+
+    def test_idle_failure_discards_without_eagerly_reopening(self):
         publisher = self.make()
         publisher.send(b"1")
+        self.opened[0].service_error = ConnectionError("broker lost while idle")
+        self.assertTrue(self.opened[0].closed_event.wait(2))
+        self.assertEqual(len(self.opened), 1)
+        publisher.send(b"2")
+        self.assertEqual(len(self.opened), 2)
+        self.assertEqual(self.opened[1].sent, [b"2"])
+
+    def test_interrupted_stop_submission_keeps_owner_available_for_cleanup(self):
+        from common.publisher.reconnecting_publisher import _Request, _STOP
+
+        publisher = self.make()
+        publisher.send(b"1")
+        owner = publisher._owner
+        original_submit = publisher._submit
+        failures, done = [], threading.Event()
+
+        def close():
+            try:
+                publisher.close()
+            except BaseException as error:
+                failures.append(error)
+            finally:
+                done.set()
+
+        with patch.object(publisher, "_submit", side_effect=KeyboardInterrupt):
+            closer = threading.Thread(target=close)
+            closer.start()
+            completed = done.wait(2)
+            if not completed:
+                original_submit(_Request(_STOP))
+            closer.join(2)
+        self.assertTrue(completed, "close joined an owner without submitting STOP")
+        self.assertEqual(len(failures), 1)
+        self.assertIsInstance(failures[0], KeyboardInterrupt)
+        self.assertIs(publisher._owner, owner)
+        self.assertTrue(owner.is_alive())
+        publisher.close()
+        self.assertFalse(owner.is_alive())
+
+    def test_close_is_idempotent_and_next_send_can_start_a_new_owner(self):
+        publisher = self.make()
+        publisher.close()
+        self.assertIsNone(publisher._owner)
+        publisher.send(b"1")
+        owner = publisher._owner
         publisher.close()
         publisher.close()
         self.assertTrue(self.opened[0].closed)
+        self.assertFalse(owner.is_alive())
+        publisher.send(b"2")
+        self.assertIsNot(owner, publisher._owner)
+        self.assertEqual(self.opened[1].sent, [b"2"])
+
+    def test_close_errors_do_not_replace_publication_failure(self):
+        publisher = self.make()
+        publisher.send(b"1")
+        error = ConnectionError("uncertain publication")
+        self.opened[0].failure = error
+
+        def fail_close():
+            raise OSError("broken socket")
+
+        self.opened[0].close = fail_close
+        with self.assertRaises(ConnectionError) as caught:
+            publisher.send(b"2")
+        self.assertIs(caught.exception, error)
+
+    def test_unexpected_owner_exit_releases_waiter_and_closes_connection(self):
+        error = SystemExit("owner failed")
+        self.fail_next = error
+        publisher = self.make()
+        with self.assertRaises(SystemExit) as caught:
+            publisher.send(b"1")
+        self.assertIs(caught.exception, error)
+        publisher._owner.join(2)
+        self.assertFalse(publisher._owner.is_alive())
+        self.assertTrue(self.opened[0].closed)
+        publisher.send(b"2")
+        self.assertEqual(self.opened[1].sent, [b"2"])
+
+    def test_concurrent_sends_are_serialized_and_wait_for_confirmation(self):
+        publisher = self.make()
+        publisher.send(b"setup")
+        connection = self.opened[0]
+        connection.send_started.clear()
+        release = connection.release_send = threading.Event()
+        results = []
+        failures = []
+
+        def send(body):
+            try:
+                publisher.send(body)
+                results.append(body)
+            except BaseException as error:
+                failures.append(error)
+
+        first = threading.Thread(target=send, args=(b"1",))
+        second = threading.Thread(target=send, args=(b"2",))
+        first.start()
+        try:
+            self.assertTrue(connection.send_started.wait(2))
+            second.start()
+            self.assertEqual(results, [])
+            self.assertEqual(connection.sent, [b"setup"])
+        finally:
+            release.set()
+            first.join(2)
+            if second.ident is not None:
+                second.join(2)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(failures, [])
+        self.assertCountEqual(results, [b"1", b"2"])
+        self.assertEqual(connection.sent, [b"setup", b"1", b"2"])
+        self.assertEqual(len(self.opened), 1)
+
+    def test_shutdown_waits_for_pending_send_and_joins_owner(self):
+        publisher = self.make()
+        publisher.send(b"setup")
+        connection = self.opened[0]
+        connection.send_started.clear()
+        release = connection.release_send = threading.Event()
+        sent, closed = threading.Event(), threading.Event()
+        owner = publisher._owner
+
+        def send():
+            publisher.send(b"pending")
+            sent.set()
+
+        def close():
+            publisher.close()
+            closed.set()
+
+        sender, closer = threading.Thread(target=send), threading.Thread(target=close)
+        sender.start()
+        try:
+            self.assertTrue(connection.send_started.wait(2))
+            closer.start()
+            self.assertFalse(sent.is_set())
+            self.assertFalse(closed.is_set())
+            self.assertFalse(connection.closed)
+        finally:
+            release.set()
+            sender.join(2)
+            if closer.ident is not None:
+                closer.join(2)
+        self.assertFalse(sender.is_alive())
+        self.assertFalse(closer.is_alive())
+        self.assertTrue(sent.is_set())
+        self.assertTrue(closed.is_set())
+        self.assertFalse(owner.is_alive())
+        self.assertEqual(connection.sent, [b"setup", b"pending"])
 
 
 class WordsProtocolTest(unittest.TestCase):

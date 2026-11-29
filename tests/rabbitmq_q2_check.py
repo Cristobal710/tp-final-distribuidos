@@ -187,7 +187,7 @@ class Scenario:
                     MISSED_PINGS='3', ELECTION_TIMEOUT_SECONDS='0.2',
                     HTTP_CONNECT_TIMEOUT_SECONDS='2', HTTP_READ_IDLE_TIMEOUT_SECONDS='5',
                     CACHE_WATCHDOG_SECONDS='60', DOWNLOAD_INTERVAL_SECONDS='0',
-                    PUBLISHER_IDLE_SECONDS='2', IMAGE_CHUNK_BYTES='65536',
+                    IMAGE_CHUNK_BYTES='65536',
                     Q2_TEST_NODE=node, Q2_CRASH_PHASE=phase,
                     Q2_CRASH_MARKER=str(self.directory / (node + '.barrier')),
                     Q2_CRASH_TRACE=str(self.directory / (node + '.trace')))

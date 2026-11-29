@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from tests.q2_live.inputs import prepare_inputs
 from tests.runtime_config import (isolate_state, isolate_restart_targets, stop_supervisors,
                                   expected_consumers, expected_controls, monitor_dependencies)
 
@@ -16,9 +17,14 @@ from tests.runtime_config import (isolate_state, isolate_restart_targets, stop_s
 parser = argparse.ArgumentParser(description='Exercise Q2 with real HTTP downloads and a warm file cache.')
 parser.add_argument('--no-build', action='store_true', help='Use existing application images.')
 parser.add_argument('--timeout', type=int, default=900, help='Maximum seconds for each phase (default: 900).')
+parser.add_argument('--images', type=int, help='Try this many distinct images instead of the small subsets.')
+parser.add_argument('--image-source', type=Path, default=Path('expected/q2.csv.gz'),
+                    help='CSV or CSV.gz with name,url,image_url (default: expected/q2.csv.gz).')
 arguments = parser.parse_args()
 if arguments.timeout < 1:
     parser.error('--timeout must be positive')
+if arguments.images is not None and arguments.images < 1:
+    parser.error('--images must be positive')
 root = Path(__file__).resolve().parents[2]
 if not arguments.no_build and not (root / 'src/nodes/classifier/main.py').is_file():
     parser.error('Missing src/nodes/classifier/main.py; restore it before building, or use --no-build with existing images.')
@@ -26,6 +32,12 @@ scripts = Path(__file__).resolve().parent
 run_id = datetime.now(timezone(timedelta(hours=-3))).strftime('%Y%m%d-%H%M%S') + '-' + uuid4().hex[:8]
 output = root / '.artifacts/q2-live' / run_id
 output.mkdir(parents=True)
+input_sizes = {'client_0': 15, 'client_1': 15}
+if arguments.images is not None:
+    source = arguments.image_source
+    if not source.is_absolute():
+        source = root / source
+    input_sizes = prepare_inputs(source, arguments.images, output / 'inputs')
 cache = output / 'state' / 'q2_cache'
 cache.mkdir(parents=True)
 project = f'tpq2{run_id.replace("-", "")}'
@@ -71,6 +83,9 @@ services['driver'] = {
     'user': f'{os.getuid()}:{os.getgid()}',
     'profiles': ['test'],
 }
+if arguments.images is not None:
+    services['driver']['environment'].update(Q2_INPUT_DIR='/test_artifacts/inputs',
+                                              Q2_SUBSETS=','.join(input_sizes))
 isolate_restart_targets(services, project)
 compose_path = output / 'compose.json'
 compose_path.write_text(json.dumps({'services': services}, indent=2))
@@ -89,8 +104,12 @@ def trace_events():
             for path in output.glob('http-*.jsonl')}
 
 
-report = {'datasets': ['client_0', 'client_1'], 'rows_per_dataset': 15, 'expected_q2_per_dataset': 3,
+report = {'datasets': list(input_sizes), 'rows_per_dataset': 15, 'expected_q2_per_dataset': 3,
           'interval_seconds_per_worker': interval, 'passed': False}
+if arguments.images is not None:
+    report.update(rows_per_dataset=input_sizes, expected_q2_per_dataset=input_sizes,
+                  requested_distinct_images=arguments.images, image_source=str(source),
+                  input_kind='synthetic biographies using expected image URLs')
 started = False
 try:
     if not arguments.no_build:
@@ -155,6 +174,14 @@ except Exception as error:
 finally:
     events = [event for items in trace_events().values() for event in items]
     report['http_status_counts'] = dict(Counter(str(event['status']) for event in events if 'status' in event))
+    forbidden = [event for event in events if event.get('status') == 403]
+    first_403 = min(forbidden, key=lambda event: event['monotonic']) if forbidden else None
+    report['first_403'] = first_403
+    report['http_200_responses_before_first_403'] = (sum(
+        event.get('status') == 200 and event['monotonic'] < first_403['monotonic']
+        for event in events) if first_403 else None)
+    report['downloaded_images_cold'] = sum(len(client['actual'])
+        for client in report.get('cold', {}).get('clients', {}).values())
     report['retry_after_headers'] = sorted({event['retry_after'] for event in events if event.get('retry_after')})
     report['test_deadline_seconds'] = arguments.timeout
     if started:

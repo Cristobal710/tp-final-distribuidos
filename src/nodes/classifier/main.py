@@ -18,12 +18,11 @@ CONTROL_EXCHANGE = os.environ["CONTROL_EXCHANGE"]
 TEXT_QUEUE = os.environ["TEXT_QUEUE"]
 BIO_QUEUE = os.environ["BIO_QUEUE"]
 RESULTS_QUEUE_PREFIX = os.environ["RESULTS_QUEUE_PREFIX"]
-IDLE_SECONDS = float(os.environ["PUBLISHER_IDLE_SECONDS"])
 
 
-# Arma un publicador que abre la cola de salida recien cuando la usa y la renueva si estuvo ociosa.
+# Arma un publicador que abre la cola de salida recien cuando la usa y mantiene sus heartbeats entre envios.
 def publisher_of(queue_name):
-    return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, queue_name), IDLE_SECONDS)
+    return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, queue_name))
 
 
 # Abre la cola de resultados de un gateway.
@@ -48,8 +47,8 @@ def main():
     )
     control_outputs = {
         f"{CONTROL_EXCHANGE}.{i}": ReconnectingPublisher(
-            lambda i=i: MessageMiddlewareExchangeRabbitMQ(RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{i}"]),
-            IDLE_SECONDS,
+            lambda i=i: MessageMiddlewareExchangeRabbitMQ(
+                RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{i}"])
         ) for i in range(CLASSIFIER_AMOUNT)
     }
     text_queue = publisher_of(TEXT_QUEUE)

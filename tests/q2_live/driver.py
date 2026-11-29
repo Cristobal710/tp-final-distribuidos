@@ -56,9 +56,9 @@ def main():
 
     try:
         gateway.start()
-        for subset in ('client_0', 'client_1'):
+        for subset in os.environ.get('Q2_SUBSETS', 'client_0,client_1').split(','):
             client = f'{phase}_{subset}'
-            directory = Path('/repo/datasets') / subset
+            directory = Path(os.environ.get('Q2_INPUT_DIR', '/repo/datasets')) / subset
             rows = json.loads((directory / 'articles.json').read_text())
             articles = []
             for row in rows:

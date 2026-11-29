@@ -50,7 +50,6 @@ def main(argv=None):
     idle = _positive_float('IMAGE_TRANSFER_IDLE_SECONDS', '30')
     watchdog_seconds = _positive_float('CACHE_WATCHDOG_SECONDS', str(max(60.0, idle * 2)))
     transfer_port = int(os.environ.get('IMAGE_TRANSFER_PORT', '9100'))
-    publisher_idle = _positive_float('PUBLISHER_IDLE_SECONDS', '30')
     with ExitStack() as cleanup:
         elected = threading.Event()
         heartbeat = HeartbeatServer(int(os.environ.get('HEARTBEAT_PORT', '9000')))
@@ -66,8 +65,7 @@ def main(argv=None):
         service = ImageCacheService(
             storage,
             lambda: MessageMiddlewareQueueRabbitMQ(host, request_queue, exclusive=True),
-            lambda replica: ReconnectingPublisher(
-                lambda: MessageMiddlewareQueueRabbitMQ(host, f'{controls}.{replica}'), publisher_idle),
+            lambda replica: ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, f'{controls}.{replica}')),
             lambda replica: (f'image_downloader_{replica}', transfer_port), elected,
             downloader_amount=downloaders, gateway_ids=gateway_ids,
             max_transfers=int(os.environ.get('CACHE_MAX_TRANSFERS', '2')),

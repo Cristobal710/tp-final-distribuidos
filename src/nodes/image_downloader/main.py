@@ -31,27 +31,25 @@ def main():
     try:
         host = os.environ["RABBITMQ_HOST"]
         exchange = os.environ.get("CONTROL_EXCHANGE", "control_image_downloader")
-        idle_seconds = float(os.environ.get("PUBLISHER_IDLE_SECONDS", "30"))
         declare_control_queues(host, exchange, downloader_amount)
         results_prefix = os.environ.get("RESULTS_QUEUE_PREFIX", "resultados")
         cache_queue = os.environ.get("Q2_CACHE_REQUEST_QUEUE", "q2_cache_requests")
         marker_exchange = os.environ.get("Q2_RESULT_MARKER_EXCHANGE", "q2_result_markers")
         directory = Path(os.environ.get("DATA_DIR", "/data"))
         images = ImageStore(directory / "images")
-        cache_publisher = ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, cache_queue), idle_seconds)
+        cache_publisher = ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, cache_queue))
         cache = CacheClient(downloader_id, cache_publisher, images,
                             port=int(os.environ.get("IMAGE_TRANSFER_PORT", "9100")),
                             rpc_timeout=float(os.environ.get("CACHE_RPC_TIMEOUT_SECONDS", "5")),
                             idle_timeout=float(os.environ.get("IMAGE_TRANSFER_IDLE_SECONDS", "30")))
 
         def open_results_queue(gateway_id):
-            return ReconnectingPublisher(
-                lambda: MessageMiddlewareQueueRabbitMQ(host, f"{results_prefix}.{gateway_id}"), idle_seconds)
+            return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, f"{results_prefix}.{gateway_id}"))
 
         def open_marker_queue(gateway_id):
             return ReconnectingPublisher(
                 lambda: MessageMiddlewareMarkerRabbitMQ(host, gateway_id, exchange_name=marker_exchange,
-                                                        results_prefix=results_prefix, cache_queue=cache_queue), idle_seconds)
+                                                        results_prefix=results_prefix, cache_queue=cache_queue))
 
         worker = ImageDownloader(
             downloader_id, lambda: MessageMiddlewareQueueRabbitMQ(host, os.environ.get("IMAGES_QUEUE", "imagenes")),

@@ -18,9 +18,9 @@ def start_node():
     return heartbeat.start()
 
 
-# Arma un publicador que abre la cola de salida recien cuando la usa y la renueva si estuvo ociosa.
-def publisher_of(host, queue_name, idle_seconds):
-    return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, queue_name), idle_seconds)
+# Arma un publicador que abre la cola de salida recien cuando la usa y mantiene sus heartbeats entre envios.
+def publisher_of(host, queue_name):
+    return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, queue_name))
 
 
 # Corre el nodo hasta que termine o reciba SIGTERM y despues apaga el heartbeat.

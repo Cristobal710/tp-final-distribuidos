@@ -14,8 +14,7 @@ ENV PYTHONUNBUFFERED=1 \
     RABBITMQ_HOST=rabbitmq \
     AVERAGE_QUEUE_PREFIX=promedio \
     FINAL_AVERAGE_QUEUE_PREFIX=promedio_final \
-    DATA_DIR=/data \
-    PUBLISHER_IDLE_SECONDS=30
+    DATA_DIR=/data
 
 COPY common ./common
 COPY nodes/average .

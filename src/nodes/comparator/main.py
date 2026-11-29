@@ -38,12 +38,9 @@ def main():
     comparison_prefix = os.environ["COMPARISON_QUEUE_PREFIX"]
     final_prefix = os.environ["FINAL_AVERAGE_QUEUE_PREFIX"]
     results_prefix = os.environ["RESULTS_QUEUE_PREFIX"]
-    idle_seconds = float(os.environ["PUBLISHER_IDLE_SECONDS"])
 
     def open_results_queue(gateway_id):
-        return ReconnectingPublisher(
-            lambda: MessageMiddlewareQueueRabbitMQ(host, f"{results_prefix}.{gateway_id}"), idle_seconds,
-        )
+        return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, f"{results_prefix}.{gateway_id}"))
 
     connections = []
     try:

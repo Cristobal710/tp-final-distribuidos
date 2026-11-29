@@ -27,7 +27,6 @@ AVERAGE_QUEUE_PREFIX = os.environ["AVERAGE_QUEUE_PREFIX"]
 COMPARISON_QUEUE_PREFIX = os.environ["COMPARISON_QUEUE_PREFIX"]
 MAX_BATCH_ROWS = int(os.environ["MAX_BATCH_ROWS"])
 MAX_BATCH_BYTES = int(os.environ["MAX_BATCH_BYTES"])
-IDLE_SECONDS = float(os.environ["PUBLISHER_IDLE_SECONDS"])
 
 
 # Devuelve las stopwords en ingles y en frances, que se sacan de todos los textos.
@@ -58,29 +57,22 @@ def main():
     control_output = ReconnectingPublisher(
         lambda: MessageMiddlewareExchangeRabbitMQ(
             RABBITMQ_HOST, CONTROL_EXCHANGE, [f"{CONTROL_EXCHANGE}.{i}" for i in range(TEXT_PROCESSOR_AMOUNT)]
-        ),
-        IDLE_SECONDS,
+        )
     )
     shard_queues = [
         ReconnectingPublisher(
-            lambda shard=shard: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, f"{WORDS_QUEUE_PREFIX}.{shard}"),
-            IDLE_SECONDS,
-        )
+            lambda shard=shard: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, f"{WORDS_QUEUE_PREFIX}.{shard}"))
         for shard in range(WORD_COUNTER_AMOUNT)
     ]
     words_output = WordsOutput(WORDS_QUEUE_PREFIX, shard_queues, MAX_BATCH_ROWS, MAX_BATCH_BYTES)
     average_queues = [
         ReconnectingPublisher(
-            lambda shard=shard: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, f"{AVERAGE_QUEUE_PREFIX}.{shard}"),
-            IDLE_SECONDS,
-        )
+            lambda shard=shard: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, f"{AVERAGE_QUEUE_PREFIX}.{shard}"))
         for shard in range(AVERAGE_AMOUNT)
     ]
     comparison_queues = [
         ReconnectingPublisher(
-            lambda target=target: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, f"{COMPARISON_QUEUE_PREFIX}.{target}"),
-            IDLE_SECONDS,
-        )
+            lambda target=target: MessageMiddlewareQueueRabbitMQ(RABBITMQ_HOST, f"{COMPARISON_QUEUE_PREFIX}.{target}"))
         for target in range(COMPARATOR_AMOUNT)
     ]
     q5_output = Q5Output(
