@@ -282,3 +282,50 @@ class DownloaderRecoveryTest(unittest.TestCase):
         with self.assertRaises(DownloadCancelled):
             worker._work_once()
         self.assertIsNone(self.job(worker).selected)
+
+    def test_an_aborted_client_frees_its_slot_deletes_its_images_and_publishes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self.make(directory, max_pending_batches=1)
+            worker._on_message(image_request(), noop, noop)
+            worker._work_once()
+            reference = self.job(worker).raw
+            self.assertIsNotNone(reference)
+            self.assertFalse(worker.can_accept())
+            done = Mock()
+            worker.abort("c1", done)
+            done.assert_called_once_with()
+            self.assertTrue(worker.can_accept())
+            self.assertFalse(worker._images.path(reference).exists())
+            ack = Mock()
+            worker._on_message(image_request(bio="b1:b"), ack, noop)
+            ack.assert_called_once_with()
+            drain_downloader(worker)
+            self.assertEqual(worker.test_output.messages, [])
+            self.assertIn("c1", self.make(directory)._finished)
+
+    def test_the_end_of_a_client_deletes_its_journal_after_its_results_were_published(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = self.make(directory)
+            worker._on_message(image_request(), noop, noop)
+            drain_downloader(worker)
+            self.assertTrue(self.job(worker).settled)
+            done = Mock()
+            worker.client_done("c1", internal.encode_client_done("c1", 0), done)
+            done.assert_called_once_with()
+            self.assertEqual(worker._clients, {})
+            self.assertEqual(list(JsonlRecoveryLog(Path(directory) / "journal").recover()), [("c1", None)])
+            self.assertEqual(list((Path(directory) / "images").rglob("*.bin")), [])
+
+    def test_a_job_whose_client_is_aborted_while_downloading_does_not_stop_the_worker(self):
+        worker = None
+
+        def fetch(url, **kwargs):
+            worker.abort("c1", Mock())
+            return b"image"
+
+        worker = self.make(fetch=fetch)
+        worker._on_message(image_request(), noop, noop)
+        self.assertTrue(worker._work_once())
+        self.assertEqual(worker._clients, {})
+        self.assertFalse(worker._work_once())
+        self.assertEqual(worker.test_output.messages, [])

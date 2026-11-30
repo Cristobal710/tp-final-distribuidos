@@ -2,6 +2,7 @@ import logging
 import threading
 from dataclasses import dataclass, field
 
+from common.client_control.cleanup import ClientCleanup
 from common.publisher.output_queue import OutputQueue
 
 from common.protocol import external, internal
@@ -60,7 +61,7 @@ class _ClientState:
     closing: bool = False
 
 
-class Classifier:
+class Classifier(ClientCleanup):
 
     def __init__(self, classifier_id, open_classification_queue, open_control_input, control_outputs,
                  text_queue, bio_queue, open_results_queue, recovery_log, *,
@@ -143,6 +144,12 @@ class Classifier:
 
     def close(self):
         self.stop()
+
+    def _drop_extra(self, client_id, state):
+        self._resume_inputs()
+
+    def client_done(self, client_id, message, done):
+        self._receive("control", message, done, lambda: None)
 
     def _fail(self, error):
         logging.error("Clasificador detenido para recuperar: %s", error)
@@ -321,7 +328,8 @@ class Classifier:
                     self._stopping.wait(self._retry_seconds)
                     continue
                 with self._lock:
-                    self._outbox.confirm(item.client_id, item.message_id, item.destination)
+                    if self._outbox.contains(item.key):
+                        self._outbox.confirm(item.client_id, item.message_id, item.destination)
                     self._finish_if_drained(item.client_id)
                     self._resume_inputs()
         except Exception as error:

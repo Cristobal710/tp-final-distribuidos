@@ -2,6 +2,7 @@ import logging
 import os
 import signal
 
+from common.client_control import listen_client_control
 from common.heartbeat import HeartbeatServer
 from common.heartbeat.heartbeat_server import RECOVERING
 from common.middleware import MessageMiddlewareQueueRabbitMQ
@@ -26,8 +27,10 @@ def publisher_of(host, queue_name):
 # Corre el nodo hasta que termine o reciba SIGTERM y despues apaga el heartbeat.
 def run_stage(stage, heartbeat):
     signal.signal(signal.SIGTERM, lambda signum, frame: stage.stop())
+    client_control = listen_client_control(heartbeat, stage.abort, lambda error: stage.stop())
     try:
         stage.run()
     finally:
+        client_control.close()
         heartbeat.stop()
     return 0

@@ -4,6 +4,7 @@ import signal
 import sys
 
 from classifier import Classifier
+from common.client_control import listen_client_control
 from common.heartbeat import HeartbeatServer
 from common.heartbeat.heartbeat_server import OK, RECOVERING
 from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ, declare_control_queues
@@ -60,9 +61,11 @@ def main():
         recovered=lambda: heartbeat.set_state(OK),
     )
     signal.signal(signal.SIGTERM, lambda signum, frame: classifier.stop())
+    client_control = listen_client_control(heartbeat, classifier.abort, classifier._fail, classifier.client_done)
     try:
         classifier.run()
     finally:
+        client_control.close()
         heartbeat.stop()
     return 0
 

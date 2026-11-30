@@ -5,6 +5,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import List, NamedTuple, Optional
 
+from common.client_control.cleanup import ClientCleanup
 from common.eof.id_tracker import IdTracker
 from common.protocol import external, internal
 from common.publisher.output_queue import OutputQueue
@@ -32,7 +33,7 @@ class _ClientState:
 
 # Cada entrada compromete estado y salidas en el mismo journal antes del ACK. El emisor reintenta las salidas
 # guardadas. El EOF es una foto local: la cola compartida puede entregar batches nuevos despues, incluso al reiniciar.
-class TextProcessor:
+class TextProcessor(ClientCleanup):
     def __init__(self, processor_id, open_text_queue, open_control_input, control_outputs, outputs,
                  classifier_amount, stop_words, recovery_log, *, max_pending_bytes=64 * 1024 * 1024,
                  recovered=None, retry_seconds=1):
@@ -51,6 +52,7 @@ class TextProcessor:
         self._recovered = recovered
         self._retry_seconds = retry_seconds
         self._clients = {}
+        self._finished = set()
         self._outbox = OutputQueue(recovery_log)
         self._classifiers = self._tracker()
         self._lock = threading.RLock()
@@ -68,12 +70,14 @@ class TextProcessor:
     def recover(self):
         with self._lock:
             self._clients.clear()
+            self._finished.clear()
             self._classifiers = self._tracker()
             self._outbox = OutputQueue(self._log)
             for client_id, record in self._log.recover():
                 if record is None:
-                    raise ValueError("El procesador de texto no retira clientes automaticamente")
-                self._apply(client_id, record)
+                    self._finished.add(client_id)
+                else:
+                    self._apply(client_id, record)
         if self._recovered:
             self._recovered()
 
@@ -113,6 +117,9 @@ class TextProcessor:
                     queue.stop_consuming()
                 except Exception:
                     logging.exception("No se pudo detener un consumidor de texto")
+
+    def _drop_extra(self, client_id, state):
+        self._classifiers.forget(client_id)
 
     def close(self):
         self.stop()
@@ -169,6 +176,9 @@ class TextProcessor:
                 if self._stopping.is_set():
                     return
                 client_id, gateway_id = value["client_id"], value["gateway_id"]
+                if client_id in self._finished:
+                    ack()
+                    return
                 state = self._clients.get(client_id) or _ClientState(gateway_id)
                 if state.gateway_id != gateway_id:
                     raise ValueError("Cambio el gateway del cliente")
@@ -278,7 +288,8 @@ class TextProcessor:
             self._stopping.wait(self._retry_seconds)
             return True
         with self._lock:
-            self._outbox.confirm(item.client_id, item.message_id, item.destination)
+            if self._outbox.contains(item.key):
+                self._outbox.confirm(item.client_id, item.message_id, item.destination)
         return True
 
     def drain(self):

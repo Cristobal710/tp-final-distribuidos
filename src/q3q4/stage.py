@@ -3,6 +3,7 @@ import threading
 from collections import deque
 from dataclasses import dataclass, field
 
+from common.client_control.cleanup import ClientCleanup
 from common.protocol import external, internal
 from common.publisher.output_queue import OutputQueue
 
@@ -27,7 +28,7 @@ class _ClientState:
 # el proceso pueda caerse en cualquier momento: cada entrada se guarda antes del ACK, las salidas se guardan antes de
 # mandarse y al arrancar se reconstruye todo reproduciendo el journal.
 # Cada nodo dice que guardar de un dato (_prepare_data y _apply_data) y como cerrar un cliente (_close_client).
-class Stage:
+class Stage(ClientCleanup):
 
     # label es como se nombra el nodo en los logs y origin como se nombra en los EOF. open_input_queue abre la cola de
     # entrada, que no se consume hasta terminar de recuperar, y open_output abre la cola de un destino. upstream es el
@@ -57,6 +58,7 @@ class Stage:
         self._wake = threading.Event()
         self._stopping = threading.Event()
         self._deferred = None
+        self._closing_client = None
         self._error = None
         self._worker_thread = threading.Thread(target=self._work, name=f"{origin}-worker")
 
@@ -112,6 +114,19 @@ class Stage:
 
     def close(self):
         self.stop()
+
+    def _drop_extra(self, client_id, state):
+        self._upstream.forget(client_id)
+        if client_id in self._to_close:
+            self._to_close.remove(client_id)
+        if client_id != self._closing_client:
+            self._delete_client_files(client_id)
+        self._resume_inputs()
+
+    def _delete_client_files(self, client_id):
+        if self._payloads is not None:
+            self._payloads.delete_client(client_id)
+        self._forget_client(client_id)
 
     # Detiene el nodo para que lo reinicien y recupere desde el journal.
     def _fail(self, error):
@@ -264,7 +279,13 @@ class Stage:
 
     # Manda una salida y la confirma en el journal. Si no puede mandarla la deja pendiente para reintentar.
     def _send(self, item):
-        body = item.body if item.body is not None else self._payloads.read(item.body_ref)
+        try:
+            body = item.body if item.body is not None else self._payloads.read(item.body_ref)
+        except OSError:
+            with self._lock:
+                if not self._outbox.contains(item.key):
+                    return True
+            raise
         try:
             self._publisher(item.destination).send(body)
         except Exception as error:
@@ -272,6 +293,8 @@ class Stage:
             self._stopping.wait(self._retry_seconds)
             return True
         with self._lock:
+            if not self._outbox.contains(item.key):
+                return True
             self._outbox.confirm(item.client_id, item.message_id, item.destination)
             self._finish_if_drained(item.client_id)
             self._resume_inputs()
@@ -281,17 +304,35 @@ class Stage:
     # todas juntas en un solo registro.
     def _close(self, client_id):
         with self._lock:
+            if client_id not in self._clients:
+                return
             gateway_id = self._clients[client_id].gateway_id
             received = self._upstream.received(client_id)
-        outputs = list(self._close_client(client_id, gateway_id, received))
+            self._closing_client = client_id
+        try:
+            outputs = list(self._close_client(client_id, gateway_id, received))
+        except Exception:
+            if not self._aborted_while_closing(client_id):
+                raise
+            return
+        if self._aborted_while_closing(client_id):
+            return
         with self._lock:
-            if self._stopping.is_set():
+            if self._stopping.is_set() or client_id not in self._clients:
                 return
             record = {"type": CLIENT_CLOSED, "gateway_id": gateway_id, "outputs": outputs}
             self._log.append(client_id, record)
             self._apply(client_id, record)
             self._finish_if_drained(client_id)
             self._wake.set()
+
+    def _aborted_while_closing(self, client_id):
+        with self._lock:
+            self._closing_client = None
+            if client_id in self._clients:
+                return False
+            self._delete_client_files(client_id)
+            return True
 
     # Devuelve el publicador de un destino, abriendolo la primera vez.
     def _publisher(self, destination):

@@ -163,6 +163,40 @@ class AverageTest(unittest.TestCase):
         self.assertTrue(self.input.stopped)
         self.assertTrue(all(output.closed for output in self.outputs))
 
+    def abort(self, client="c1"):
+        done = Mock()
+        self.worker.abort(client, done)
+        self.input.pump()
+        done.assert_called_once()
+
+    def test_an_aborted_client_is_forgotten_and_its_late_messages_are_dropped(self):
+        self.stats(10, 1)
+        self.stats(4, 1, client="c2")
+        self.abort()
+        self.assertEqual(set(self.worker._clients), {"c2"})
+        self.stats(18, 9)
+        self.eof("text_processor_0")
+        self.eof("text_processor_1")
+        self.assertEqual(self.outputs[0].messages, [])
+        self.restart()
+        self.assertEqual(set(self.worker._clients), {"c2"})
+        self.assertIn("c1", self.worker._finished)
+        self.abort()
+
+    def test_an_aborted_client_does_not_send_its_pending_final_average(self):
+        failing = OutputQueue()
+        failing.send = Mock(side_effect=OSError("caida"))
+        self.worker = self.start([failing, OutputQueue()])
+        self.stats(10, 1)
+        self.stats(18, 9)
+        self.eof("text_processor_0")
+        with self.assertRaises(OSError):
+            self.eof("text_processor_1")
+        self.abort()
+        self.restart()
+        self.assertEqual(self.worker._clients, {})
+        self.assertTrue(all(not output.messages for output in self.outputs))
+
 
 if __name__ == "__main__":
     unittest.main()

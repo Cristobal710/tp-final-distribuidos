@@ -3,6 +3,7 @@ import os
 import signal
 import sys
 
+from common.client_control import listen_client_control
 from common.heartbeat import HeartbeatServer
 from common.heartbeat.heartbeat_server import OK, RECOVERING
 from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ, declare_control_queues
@@ -41,7 +42,11 @@ def main():
             recovered=lambda: heartbeat.set_state(OK),
         )
         signal.signal(signal.SIGTERM, lambda signum, frame: worker.stop())
-        worker.run()
+        client_control = listen_client_control(heartbeat, worker.abort, worker._fail, worker.client_done)
+        try:
+            worker.run()
+        finally:
+            client_control.close()
     finally:
         heartbeat.stop()
     return 0

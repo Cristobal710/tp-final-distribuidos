@@ -3,6 +3,7 @@ import os
 import signal
 import sys
 
+from common.client_control import declare_client_control_queues, open_client_control_output
 from common.middleware import MessageMiddlewareQueueRabbitMQ
 from common.publisher import ReconnectingPublisher
 from server import Server
@@ -32,7 +33,10 @@ def main():
         spool_directory=os.environ.get("Q2_SPOOL_DIR", "/data/q2_spool"),
         max_image_senders=int(os.environ.get("GATEWAY_MAX_IMAGE_SENDERS", "2")),
     )
-    server = Server(SERVER_HOST, SERVER_PORT, GATEWAY_ID, open_classification_queue, results)
+    client_control_nodes = [name for name in os.environ["CLIENT_CONTROL_NODES"].split(",") if name]
+    declare_client_control_queues(RABBITMQ_HOST, client_control_nodes)
+    client_control = ReconnectingPublisher(lambda: open_client_control_output(RABBITMQ_HOST))
+    server = Server(SERVER_HOST, SERVER_PORT, GATEWAY_ID, open_classification_queue, results, client_control)
     signal.signal(signal.SIGTERM, lambda signum, frame: server.stop())
     server.run()
     return 0

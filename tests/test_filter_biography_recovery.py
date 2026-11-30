@@ -54,6 +54,43 @@ class FilterRecoveryTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 make_filter(self, directory, max_rows=1)
 
+    def test_an_abort_while_sending_drops_the_client_without_confirming_its_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = make_filter(self, directory)
+            worker._on_message(internal.encode_bios("c", 0, [bio()], "b0:b"), noop, noop)
+            entered, release = threading.Event(), threading.Event()
+            worker.test_images.send = lambda body: (entered.set(), release.wait(3))
+            sender = threading.Thread(target=worker._send_one)
+            sender.start()
+            self.assertTrue(entered.wait(1))
+            done = Mock()
+            try:
+                worker.abort("c", done)
+            finally:
+                release.set()
+                sender.join(3)
+            done.assert_called_once_with()
+            self.assertFalse(sender.is_alive())
+            self.assertIsNone(worker._outbox.peek())
+            self.assertEqual(worker._clients, {})
+            ack = Mock()
+            worker._on_message(internal.encode_bios("c", 0, [bio()], "b1:b"), ack, noop)
+            ack.assert_called_once_with()
+            self.assertIsNone(worker._outbox.peek())
+            self.assertEqual(list(JsonlRecoveryLog(directory).recover()), [("c", None)])
+            self.assertIn("c", make_filter(self, directory)._finished)
+
+    def test_the_end_of_a_client_announced_by_the_gateway_closes_it_and_deletes_its_journal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            worker = make_filter(self, directory)
+            worker._on_message(internal.encode_bios("c", 0, [bio()], "b0:b"), noop, noop)
+            done = Mock()
+            worker.client_done("c", internal.encode_client_done("c", 0), done)
+            done.assert_called_once_with()
+            worker._send_one()
+            self.assertIn("c", worker._finished)
+            self.assertEqual(list(JsonlRecoveryLog(directory).recover()), [("c", None)])
+
     def test_client_done_waits_for_active_sender_and_retires_remaining_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
             worker = make_filter(self, directory)

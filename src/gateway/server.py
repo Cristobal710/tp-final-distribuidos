@@ -1,15 +1,19 @@
 import logging
+import select
 import socket
 import threading
 import uuid
 
 from common.protocol import articles, external, internal
 
+RESULTS_POLL_SECONDS = 1
+CLIENT_CONTROL_RETRY_SECONDS = 1
+
 
 # Acepta clientes por TCP y publica sus articulos en la cola de clasificacion, con un hilo por cliente.
 class Server:
 
-    def __init__(self, host, port, gateway_id, open_classification_queue, results=None):
+    def __init__(self, host, port, gateway_id, open_classification_queue, results=None, client_control=None):
         self._address = (host, port)
         self._gateway_id = gateway_id
         self._open_classification_queue = open_classification_queue
@@ -17,7 +21,9 @@ class Server:
         self._lock = threading.Lock()
         self._clients = []
         self._stopping = False
+        self._stopped = threading.Event()
         self._results = results
+        self._client_control = client_control
         if results is not None:
             results.on_failure = self.stop
 
@@ -47,11 +53,14 @@ class Server:
             self._stop_clients()
             if self._results is not None:
                 self._results.close()
+            if self._client_control is not None:
+                self._client_control.close()
         logging.info("Gateway detenido")
 
     # Deja de aceptar clientes, destrabando el accept desde el handler de SIGTERM.
     def stop(self):
         self._stopping = True
+        self._stopped.set()
         if self._server_socket is None:
             return
         try:
@@ -79,6 +88,7 @@ class Server:
         classification_queue = None
         session = self._results.register(client_id, client_socket) if self._results is not None else None
         batches = 0
+        completed = False
         with client_socket:
             try:
                 classification_queue = self._open_classification_queue()
@@ -94,11 +104,9 @@ class Server:
                         self._publish_end_of_data(classification_queue, client_id, batches)
                         classification_queue.close()
                         classification_queue = None
-                        if session is not None:
-                            while not self._stopping and not session.done.wait(1):
-                                pass
+                        completed = session is None or self._wait_results(client_id, client_socket, session)
                         return
-            except ConnectionError:
+            except (ConnectionError, OSError):
                 if not self._stopping:
                     logging.error(f"Cliente {client_id}: se cortó la conexión antes del fin de los datos")
             except external.ProtocolError as e:
@@ -110,6 +118,41 @@ class Server:
                     classification_queue.close()
                 if self._results is not None:
                     self._results.unregister(client_id)
+                if completed:
+                    self._notify(client_id, internal.encode_client_done(client_id, self._gateway_id), "fin")
+                else:
+                    self._notify(client_id, internal.encode_client_abort(client_id, self._gateway_id), "aborto")
+
+    def _wait_results(self, client_id, client_socket, session):
+        while not self._stopping:
+            if session.done.wait(RESULTS_POLL_SECONDS):
+                return not session.failed
+            if self._client_left(client_socket):
+                if session.done.wait(RESULTS_POLL_SECONDS):
+                    return not session.failed
+                logging.error(f"Cliente {client_id}: se desconectó esperando resultados")
+                return False
+        return True
+
+    @staticmethod
+    def _client_left(client_socket):
+        try:
+            readable, _, _ = select.select([client_socket], [], [], 0)
+            return bool(readable) and client_socket.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def _notify(self, client_id, message, what):
+        if self._client_control is None:
+            return
+        while not self._stopping:
+            try:
+                self._client_control.send(message)
+                logging.info(f"Cliente {client_id}: {what} publicado")
+                return
+            except Exception as e:
+                logging.warning(f"Cliente {client_id}: {what} pendiente, se reintenta: {e}")
+                self._stopped.wait(CLIENT_CONTROL_RETRY_SECONDS)
 
     # Publica un batch de articulos del cliente en la cola de clasificacion.
     def _publish_articles(self, classification_queue, client_id, msg_id, article_list):

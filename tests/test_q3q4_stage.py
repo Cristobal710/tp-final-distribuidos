@@ -340,6 +340,52 @@ class StageTest(unittest.TestCase):
             stage.run()
         self.assertEqual(opened, [1])
 
+    # ---- abortos
+
+    def abort(self, stage, client_id="c1"):
+        done = mock.Mock()
+        stage.abort(client_id, done)
+        done.assert_called_once()
+
+    def test_an_aborted_client_is_forgotten_and_what_arrives_later_is_dropped(self):
+        stage = self.started()
+        self.deliver(stage, shared_message("c1", "sol"), shared_message("c2", "mar"))
+        self.abort(stage)
+        self.assertEqual(self.deliver(stage, shared_message("c1", "luna"), eof_message("c1", "word_counter_0", 2)), 2)
+        stage.drain()
+        self.assertEqual(stage.closings, [])
+        self.assertNotIn("c1", stage.words)
+        self.assertEqual(self.received().sent, [])
+        restarted = self.started()
+        self.assertEqual(set(restarted._clients), {"c2"})
+        self.assertIn("c1", restarted._finished)
+
+    def test_an_aborted_client_does_not_send_what_it_had_pending_and_leaves_no_files(self):
+        stage = self.started(big_rows=40)
+        self.deliver(stage, shared_message("c1", "sol"), eof_message("c1", "word_counter_0", 1))
+        stage.work_once()
+        self.assertTrue(stage._outbox.has_pending("c1"))
+        self.abort(stage)
+        stage.drain()
+        self.assertEqual(self.received().sent, [])
+        self.assertEqual(self.env.leftovers(), [])
+
+    def test_an_abort_while_the_client_is_being_closed_drops_what_the_close_built(self):
+        stage = self.started(big_rows=40)
+        self.deliver(stage, shared_message("c1", "sol"), eof_message("c1", "word_counter_0", 1))
+        close_client = stage._close_client
+
+        def close_and_abort(*args):
+            outputs = close_client(*args)
+            self.abort(stage)
+            return outputs
+
+        stage._close_client = close_and_abort
+        stage.drain()
+        self.assertEqual(self.received().sent, [])
+        self.assertEqual(self.env.leftovers(), [])
+        self.assertIn("c1", stage._finished)
+
 
 class WordBucketsTest(unittest.TestCase):
 

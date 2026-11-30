@@ -24,11 +24,13 @@ class MsgType(IntEnum):
     Q2_MANIFEST = 15
     Q2_STATUS_REQUEST = 16
     Q2_STATUS_REPLY = 17
+    CLIENT_ABORT = 18
 
 
 # Campos que tiene que traer cada mensaje de control.
 REQUIRED_FIELDS = {
     MsgType.CLIENT_DONE: ("gateway_id", "msg_id"),
+    MsgType.CLIENT_ABORT: ("gateway_id", "msg_id"),
     MsgType.EOF: ("gateway_id", "origin", "processed", "total", "sent"),
     MsgType.LATE_EOF: ("gateway_id", "origin", "processed", "sent"),
     MsgType.WORDS: ("gateway_id",),
@@ -282,6 +284,11 @@ def _add_tracking(value, msg_id, processed_ids, sent_ids):
 def encode_client_done(client_id, gateway_id):
     return external.serialize({"type": MsgType.CLIENT_DONE, "client_id": client_id,
                                "gateway_id": gateway_id, "msg_id": f"gateway_{gateway_id}:done"})
+
+
+def encode_client_abort(client_id, gateway_id):
+    return external.serialize({"type": MsgType.CLIENT_ABORT, "client_id": client_id,
+                               "gateway_id": gateway_id, "msg_id": f"gateway_{gateway_id}:abort"})
 
 
 # Valida que cada fila tenga los campos del tipo y las convierte en ese tipo.
