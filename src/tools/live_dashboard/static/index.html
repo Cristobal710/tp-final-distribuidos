@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#111518" />
+    <title>Live architecture · Distributed pipeline</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/vendor/cytoscape.min.js"></script>
+    <script defer src="/layout.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header class="masthead">
+      <div>
+        <p class="eyebrow">DISTRIBUTED PIPELINE</p>
+        <h1>Live architecture</h1>
+      </div>
+      <div class="live-state">
+        <span class="live-dot" id="live-dot"></span
+        ><span id="freshness">Connecting…</span>
+      </div>
+    </header>
+    <main>
+      <section class="observer-banner" aria-live="polite">
+        <div>
+          <strong id="observer-title">Waiting for monitor observations</strong>
+          <p id="observer-detail">
+            Worker status comes from the existing monitor heartbeat cycle.
+          </p>
+        </div>
+        <span class="badge" id="observer-state">CONNECTING</span>
+      </section>
+      <section class="source-row" aria-label="Observation sources">
+        <div class="source">
+          <span class="source-dot" id="docker-dot"></span><strong>Docker</strong
+          ><span id="docker-source">Connecting</span>
+        </div>
+        <div class="source">
+          <span class="source-dot" id="monitors-dot"></span
+          ><strong>Monitors</strong><span id="monitors-source">Connecting</span>
+        </div>
+        <div class="source">
+          <span class="source-dot" id="rabbitmq-dot"></span
+          ><strong>RabbitMQ</strong><span id="rabbitmq-source">Connecting</span>
+        </div>
+        <span class="source-footnote">Current observations · no history</span>
+      </section>
+      <p
+        id="connection-error"
+        class="connection-error"
+        role="status"
+        hidden
+      ></p>
+      <div class="workspace">
+        <section class="graph-card" aria-label="Architecture graph">
+          <div class="graph-heading">
+            <div>
+              <h2>Pipeline topology</h2>
+              <p id="graph-summary">Discovering services and queues…</p>
+            </div>
+            <button
+              id="pause"
+              class="button"
+              type="button"
+              aria-pressed="false"
+            >
+              Pause view
+            </button>
+          </div>
+          <div class="toolbar">
+            <label class="search"
+              ><input
+                id="search"
+                type="search"
+                placeholder="Find a node or queue…"
+                aria-label="Find a node or queue" /><span
+                id="search-count"
+              ></span
+            ></label>
+            <button
+              id="group-toggle"
+              class="button"
+              type="button"
+              aria-pressed="false"
+            >
+              Show instances
+            </button>
+            <button id="fit" class="button" type="button">Fit graph</button>
+            <button id="reset-layout" class="button" type="button">
+              Reset layout
+            </button>
+            <button id="fullscreen" class="button" type="button">
+              Full screen
+            </button>
+          </div>
+          <fieldset class="layers">
+            <legend class="sr-only">Visible connection layers</legend>
+            <span class="layer-caption">Connections</span>
+            <label
+              ><input type="checkbox" value="data" checked /><span
+                class="layer-dot data"
+              ></span
+              >Data</label
+            >
+            <label
+              ><input type="checkbox" value="tcp" checked /><span
+                class="layer-dot tcp"
+              ></span
+              >TCP</label
+            >
+            <label
+              ><input type="checkbox" value="control" /><span
+                class="layer-dot control"
+              ></span
+              >Control</label
+            >
+            <label
+              ><input type="checkbox" value="supervision" /><span
+                class="layer-dot supervision"
+              ></span
+              >Supervision</label
+            >
+            <label
+              ><input type="checkbox" value="election" /><span
+                class="layer-dot election"
+              ></span
+              >Election</label
+            >
+          </fieldset>
+          <div class="graph-surface">
+            <div
+              id="graph"
+              role="img"
+              aria-label="Interactive graph of services, queues, and configured connections"
+            ></div>
+            <div id="empty-graph" class="empty-graph">
+              Waiting for the first architecture snapshot…
+            </div>
+            <div class="canvas-controls">
+              <button id="zoom-in" type="button" aria-label="Zoom in">+</button
+              ><button id="zoom-out" type="button" aria-label="Zoom out">
+                −
+              </button>
+            </div>
+          </div>
+          <div class="graph-footer">
+            <span><span class="legend-dot good"></span>Responding / empty</span
+            ><span
+              ><span class="legend-dot blue"></span>Recovering / in flight</span
+            >
+            <span
+              ><span class="legend-dot warning"></span>Waiting /
+              restarting</span
+            ><span><span class="legend-dot bad"></span>Needs attention</span>
+            <span><span class="legend-dot unknown"></span>Unknown / stale</span
+            ><span class="footer-hint">Select a group to expand it</span>
+          </div>
+        </section>
+        <aside class="details-card" aria-label="Selected element details">
+          <div class="details-heading">
+            <p class="eyebrow">INSPECTOR</p>
+            <h2 id="details-title">Explore the architecture</h2>
+          </div>
+          <div id="details-content" class="details-content">
+            <div class="inspector-empty">
+              <p>
+                Select a service, queue, or connection to inspect its current
+                observations. Scroll to zoom and drag the canvas to explore.
+              </p>
+            </div>
+          </div>
+          <div class="inspector-note">
+            <strong>What the graph shows</strong>
+            <p>
+              Arrows represent configured routes. They do not indicate messages
+              currently travelling along a connection.
+            </p>
+            <p>
+              A running container does not by itself confirm application
+              responsiveness. Queue counts are messages, which may contain
+              batches.
+            </p>
+          </div>
+        </aside>
+      </div>
+      <p class="page-note">
+        Worker observations reuse monitor heartbeats. The dashboard sends no
+        additional worker probes.
+      </p>
+    </main>
+  </body>
+</html>

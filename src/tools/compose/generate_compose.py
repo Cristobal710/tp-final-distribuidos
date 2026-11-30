@@ -164,6 +164,8 @@ def monitor_service(index, counts, watched):
             f"      MISSED_PINGS: ${{MONITOR_MISSED_PINGS:-10}}\n"
             f"      RESTART_GRACE_SECONDS: ${{MONITOR_RESTART_GRACE_SECONDS:-30}}\n"
             f"      MAX_CONCURRENT_RESTARTS: ${{MONITOR_MAX_CONCURRENT_RESTARTS:-2}}\n"
+            f"      MONITOR_STATUS_ENABLED: ${{MONITOR_STATUS_ENABLED:-1}}\n"
+            f"      MONITOR_STATUS_PORT: ${{MONITOR_STATUS_PORT:-9101}}\n"
             f"    volumes:\n"
             f"      - {DOCKER_SOCKET}:{DOCKER_SOCKET}\n\n")
 

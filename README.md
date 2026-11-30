@@ -69,6 +69,70 @@ El monitor procesa respuestas pendientes antes de evaluar vencimientos. Si su pr
 
 `python3 -m tests.run_monitor_check` ejecuta un smoke aislado con la cantidad configurada de trabajadores (sólo heartbeat) y monitores reales: arranque, pausa del monitor, caída de un trabajador y apagado ordenado. `python3 -m tests.run_q2_freeze_check` verifica recuperación de una caché detenida con SIGSTOP y conservación del estado. Ambos usan nombres, red y estado propios; `--no-build` reutiliza las imágenes existentes. La prueba del pipeline completo con dos clientes de 15 artículos es `make test-reduced`.
 
+### Visualización en vivo
+
+Después de `make up`, ejecutar `make dashboard` desde otra terminal y abrir
+<http://127.0.0.1:8787>. El dashboard corre en el host con Python 3, sin dependencias
+Python adicionales, Prometheus, Grafana ni historial. La biblioteca del grafo está
+incluida en el repositorio y no necesita Internet. Si las imágenes de los monitores
+son anteriores a esta funcionalidad, `make up` las reconstruye y recrea.
+
+El grafo muestra servicios, réplicas y colas, con conexiones dirigidas entre
+productores, colas y consumidores, resultados al gateway y transferencias TCP de
+imágenes. Inicialmente agrupa las réplicas; seleccionar un grupo lo expande. También
+permite buscar, ajustar el zoom, mover nodos y filtrar las conexiones de datos,
+control, supervisión y elección. El diseño compacto desplaza los grupos cercanos
+al expandir réplicas y recupera el espacio con `Collapse group` en el inspector.
+Las posiciones y el encuadre se conservan al actualizar; `Reset layout` deshace los
+movimientos manuales. Los contadores grandes se abrevian en el grafo y se muestran
+completos en el inspector. `make test-dashboard-layout` verifica el diseño con Node.js.
+
+La visualización **no envía PING adicionales a trabajadores ni cachés**. Cada monitor
+expone un `GET /status` interno en el puerto 9101 con una copia de las observaciones
+que su bucle ya recibe. El dashboard consulta los monitores cada 2 segundos, Docker
+cada 3 segundos y RabbitMQ cada 5 segundos. Un solo colector atiende a todas las
+pestañas. El protocolo PING/PONG y las decisiones de elección y reinicio se mantienen.
+
+Sólo un líder con observaciones recientes es fuente de estado de los trabajadores.
+Durante elecciones, informes contradictorios o falta de observaciones, el dashboard
+lo indica sin reutilizar estados verdes anteriores. La edad de la copia y del bucle
+del monitor permiten detectar un bucle detenido aunque su servidor HTTP responda.
+Los estados de recuperación, gracia de reinicio y reinicio pendiente se muestran
+por separado. El gateway y los clientes muestran estado de contenedor, no una prueba
+de respuesta de la aplicación; un cliente que sale con código 0 no se marca como una
+caída. No se infiere el fin de una ejecución por tener las colas vacías.
+
+Las colas muestran mensajes listos, sin ACK, totales y cantidad de consumidores.
+Son mensajes RabbitMQ, que pueden contener batches de artículos. Una cola ausente
+se distingue de una vacía. Ante errores de lectura, los valores anteriores quedan
+marcados como desactualizados; no se reemplazan por ceros. Las flechas representan
+rutas configuradas, no tráfico individual observado. El rol de las cachés no se
+deduce de su heartbeat; las insignias de líder/seguidor corresponden a monitores.
+
+Se requiere acceso al socket Docker y Docker Engine nativo en Linux con acceso
+desde el host a las IP del bridge de los monitores. Docker Desktop, daemons remotos
+y algunas instalaciones rootless no permiten ese acceso; se informa el error sin
+sondear trabajadores como alternativa. El backend sólo lee la API de Docker y la
+API de administración de RabbitMQ. No expone operaciones de reinicio, purga ni
+consumo de mensajes. `Ctrl-C` cierra el dashboard sin detener el pipeline.
+
+Configuración opcional en el entorno o `.env`:
+
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `DASHBOARD_PORT` | `8787` | Puerto HTTP del dashboard, ligado a `127.0.0.1` |
+| `COMPOSE_PROJECT_NAME` | Nombre del directorio del repositorio | Proyecto cuyos contenedores se observan |
+| `DASHBOARD_RABBITMQ_URL` | `http://127.0.0.1:<puerto management>` | API de administración; respeta `RABBITMQ_MANAGEMENT_HOST_PORT` |
+| `DASHBOARD_RABBITMQ_USER` | `guest` | Usuario de la API de administración |
+| `DASHBOARD_RABBITMQ_PASSWORD` | `guest` | Contraseña, usada solamente en el backend |
+| `DASHBOARD_RABBITMQ_VHOST` | `/` | Virtual host de las colas |
+| `MONITOR_STATUS_ENABLED` | `1` | Habilita el endpoint de cada monitor; `0` lo deshabilita |
+| `MONITOR_STATUS_PORT` | `9101` | Puerto interno del endpoint, sin publicarlo en el host |
+
+`make dashboard DASHBOARD_ARGS="--project otro-proyecto --port 8788"` permite elegir
+otro proyecto o puerto. `python3 -m src.tools.live_dashboard --help` muestra las
+opciones, incluyendo `--docker-socket` para un socket Unix alternativo.
+
 ### Validación de resultados
 
 `make expected`: calcula las 5 consultas directamente sobre los mismos archivos y filas que manda el cliente, sin pasar por el sistema, y las escribe en `results/expected/` junto con sus hashes. En una corrida reducida también baja las imágenes de Q2 y guarda su sha256; con el dataset completo no, porque son más de 300 mil descargas. Usa el mismo `DATASET_ROWS_PER_PATTERN` que el cliente, definido una sola vez en `x-dataset` del compose. Por defecto es 0 (dataset completo) y se puede cambiar desde el host, por ejemplo con `export DATASET_ROWS_PER_PATTERN=20000` antes de `make expected` y `make run`. Para comparar contra lo recién calculado: `make hashes EXPECTED=/results/expected`. Sin ese `EXPECTED`, una corrida reducida se compara contra el dataset completo y da `DIFIERE`.

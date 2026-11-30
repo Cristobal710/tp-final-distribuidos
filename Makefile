@@ -4,6 +4,15 @@ compose:
 	python3 src/tools/compose/generate_compose.py
 .PHONY: compose
 
+# Host process; reads existing monitor snapshots and management APIs only.
+dashboard:
+	python3 -m src.tools.live_dashboard $(DASHBOARD_ARGS)
+.PHONY: dashboard
+
+test-dashboard-layout:
+	node --test tests/live_dashboard_layout.test.cjs
+.PHONY: test-dashboard-layout
+
 # Optional: startup already checks/initializes the shared cache volume automatically.
 init-cache: compose
 	docker compose build image_cache_0

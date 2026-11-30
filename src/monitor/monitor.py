@@ -3,9 +3,12 @@ import logging
 import math
 import threading
 import time
+import uuid
 from concurrent.futures import Future
 
 from common.election.bully import Bully, ELECTING, FOLLOWER, LEADER, ELECTION, ANSWER, COORDINATOR
+from common.heartbeat import parse_pong
+from status_server import StatusSnapshot
 
 
 class Monitor(Bully):
@@ -22,16 +25,76 @@ class Monitor(Bully):
         self._leadership = threading.Event()
         self._leader_since = self._last_tick = clock()
         self._probe_until = 0.0
+        self._status_instance_id = uuid.uuid4().hex
+        self._leadership_generation = 0
+        self._reported_states = {}
+        self._status_snapshot = StatusSnapshot(clock)
+        self._status_published_at = float('-inf')
+        self._publish_status(force=True)
+
+    @property
+    def status_snapshot(self):
+        return self._status_snapshot
+
+    def _publish_status(self, force=False):
+        # Only the event loop publishes; the HTTP thread never reads live dicts.
+        try:
+            now = self._clock()
+            if not force and now - self._status_published_at < min(0.5, self._ping_interval):
+                return
+            active = self._role == LEADER and self._leadership.is_set()
+            nodes = {}
+            for target in self._targets():
+                observation = self._reported_states.get(target)
+                observed = active and observation is not None and observation[2] == self._leadership_generation
+                nodes[target] = {
+                    'state': observation[0] if observed else None,
+                    'heartbeat_age_seconds': max(0, now - observation[1]) if observed else None,
+                    'observed_in_generation': observed,
+                    'grace_remaining_seconds': max(0, self._restart_not_before.get(target, 0) - now),
+                    'restart_pending': target in self._pending,
+                }
+            self._status_snapshot.publish({
+                'schema_version': 1, 'instance_id': self._status_instance_id,
+                'monitor_id': self._id, 'name': self._monitors[self._id],
+                'role': self._role, 'leader_id': self._leader,
+                'leadership_generation': self._leadership_generation,
+                'leadership_age_seconds': max(0, now - self._leader_since) if active else None,
+                'snapshot_age_seconds': 0, 'last_tick_age_seconds': max(0, now - self._last_tick),
+                'timeout_seconds': self._timeout, 'ping_interval_seconds': self._ping_interval,
+                'stopping': self._stopping, 'receive_backlog': self._receive_backlog,
+                'probe_remaining_seconds': max(0, self._probe_until - now), 'nodes': nodes,
+            }, now=now)
+            self._status_published_at = now
+        except Exception:
+            logging.exception('Could not publish monitor status; supervision continues')
+
+    def start(self):
+        super().start()
+        self._publish_status(force=True)
+
+    def handle(self, message, address):
+        super().handle(message, address)
+        # Retain information from packets the monitor already receives. Do not
+        # send requests, change the payload, or change Bully's acceptance rules.
+        pong = parse_pong(message)
+        if pong is not None:
+            target, state = pong[0].rpartition(':')[0], pong[1]
+            if target in self._targets():
+                generation = self._leadership_generation if self._role == LEADER and self._leadership.is_set() else None
+                self._reported_states[target] = (state, self._last_seen[target], generation)
 
     def _became_leader(self, now):
         if self._leadership.is_set():
             return
+        self._leadership_generation += 1
         self._leadership = threading.Event()
         self._leadership.set()
         self._leader_since = now
         for target in self._targets():
             self._restart_not_before[target] = max(
                 self._restart_not_before.get(target, 0), now + self._grace_seconds)
+        self._publish_status(force=True)
 
     def _disable_restarts(self):
         self._leadership.clear()
@@ -45,6 +108,7 @@ class Monitor(Bully):
     def stop(self):
         self._disable_restarts()
         super().stop()
+        self._publish_status(force=True)
 
     def tick(self):
         if self._stopping:
@@ -58,6 +122,7 @@ class Monitor(Bully):
         self._observe_restarts(now)
         super().tick()
         self._observe_restarts(self._clock())
+        self._publish_status()
 
     def _may_restart(self, target, leadership, now):
         return (not self._stopping and self._role == LEADER and leadership.is_set()
@@ -87,6 +152,7 @@ class Monitor(Bully):
                 future = self._submit_restart(target, leadership)
                 if future is not None:
                     self._pending[target] = (future, now)
+                    self._reported_states.pop(target, None)
                     age = now - self._last_seen.get(target, self._leader_since)
                     logging.warning("Monitor %s: reinicio admitido para %s (sin PONG %.1fs)",
                                     self._id, target, age)

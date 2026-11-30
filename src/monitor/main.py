@@ -6,6 +6,7 @@ import sys
 from monitor import Monitor
 from restarter import BackgroundRestarter, DockerRestarter
 from transport import UdpTransport
+from status_server import StatusServer
 
 MONITOR_ID = int(os.environ["MONITOR_ID"])
 MONITOR_AMOUNT = int(os.environ["MONITOR_AMOUNT"])
@@ -17,6 +18,16 @@ RESTART_GRACE_SECONDS = float(os.environ["RESTART_GRACE_SECONDS"])
 ELECTION_TIMEOUT_SECONDS = float(os.environ["ELECTION_TIMEOUT_SECONDS"])
 DOCKER_SOCKET = os.environ["DOCKER_SOCKET"]
 MAX_CONCURRENT_RESTARTS = int(os.environ.get("MAX_CONCURRENT_RESTARTS", "2"))
+
+
+def _start_status_server(monitor):
+    if os.environ.get('MONITOR_STATUS_ENABLED', '1').lower() in ('0', 'false', 'no', 'off'):
+        return None
+    try:
+        return StatusServer(monitor.status_snapshot, port=int(os.environ.get('MONITOR_STATUS_PORT', '9101'))).start()
+    except Exception:
+        logging.exception('Monitor status endpoint unavailable; supervision continues')
+        return None
 
 
 def main():
@@ -31,10 +42,16 @@ def main():
     )
     signal.signal(signal.SIGTERM, lambda signum, frame: monitor.stop())
     signal.signal(signal.SIGINT, lambda signum, frame: monitor.stop())
+    status_server = _start_status_server(monitor)
     try:
         monitor.run()
     finally:
         monitor.stop()
+        if status_server is not None:
+            try:
+                status_server.close()
+            except Exception:
+                logging.exception('Could not close monitor status endpoint')
         if not restart.close(timeout=30):
             logging.warning("Tiempo de cierre agotado; algun reinicio sigue sin confirmar")
         transport.close()
