@@ -23,15 +23,15 @@ class _ClientState:
     closed: bool = False
 
 
-# Nodo que consume una cola, guarda en un journal lo que le manda la etapa anterior y, cuando esa etapa avisa que termino
-# los datos de un cliente, lo cierra: arma sus salidas, las guarda y las manda desde una outbox. Esta pensado para que
-# el proceso pueda caerse en cualquier momento: cada entrada se guarda antes del ACK, las salidas se guardan antes de
+# Consume una cola, guarda en un journal lo que le manda la etapa anterior y, cuando esa etapa avisa que terminó
+# los datos de un cliente, lo cierra: arma sus salidas, las guarda y las manda. 
+# Cada entrada se guarda antes del ACK, las salidas se guardan antes de
 # mandarse y al arrancar se reconstruye todo reproduciendo el journal.
-# Cada nodo dice que guardar de un dato (_prepare_data y _apply_data) y como cerrar un cliente (_close_client).
 class Stage(ClientCleanup):
 
-    # label es como se nombra el nodo en los logs y origin como se nombra en los EOF. open_input_queue abre la cola de
-    # entrada, que no se consume hasta terminar de recuperar, y open_output abre la cola de un destino. upstream es el
+    # label es como se nombra el nodo en los logs y origin como se nombra en los EOF. 
+    # open_input_queue abre la cola de entrada, que no se consume hasta terminar de recuperar, 
+    # y open_output abre la cola de un destino. upstream es el
     # tracker de la etapa anterior y data_type el tipo de los mensajes con datos que le manda.
     def __init__(self, label, origin, open_input_queue, open_output, upstream, data_type, recovery_log, *,
                  payloads=None, max_pending_bytes=64 * 1024 * 1024, recovered=None, retry_seconds=1):
@@ -62,8 +62,7 @@ class Stage(ClientCleanup):
         self._error = None
         self._worker_thread = threading.Thread(target=self._work, name=f"{origin}-worker")
 
-    # Reconstruye el estado reproduciendo el journal y deja pendiente lo que habia quedado a medias: salidas sin
-    # confirmar y clientes completos que todavia no se cerraron.
+    # Reconstruye el estado reproduciendo el journal y deja pendiente lo que habia quedado a medias.
     def recover(self):
         with self._lock:
             self._clients.clear()

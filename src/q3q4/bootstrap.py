@@ -9,8 +9,8 @@ from common.middleware import MessageMiddlewareQueueRabbitMQ
 from common.publisher import ReconnectingPublisher
 
 
-# Deja listo el proceso de un nodo: configura el log y levanta el heartbeat, que avisa que esta recuperando hasta que
-# el nodo termine de reproducir su journal. Devuelve el servidor de heartbeat.
+# Configura el log y levanta el heartbeat, que avisa que esta recuperando hasta que
+# el nodo termine de procesar su journal.
 def start_node():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("pika").setLevel(logging.WARNING)
@@ -19,7 +19,7 @@ def start_node():
     return heartbeat.start()
 
 
-# Arma un publicador que abre la cola de salida recien cuando la usa y mantiene sus heartbeats entre envios.
+# Arma un publicador que abre la cola de salida uando se va a utilizar y mantiene sus heartbeats entre envios.
 def publisher_of(host, queue_name):
     return ReconnectingPublisher(lambda: MessageMiddlewareQueueRabbitMQ(host, queue_name))
 

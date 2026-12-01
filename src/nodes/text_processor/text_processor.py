@@ -31,8 +31,8 @@ class _ClientState:
     eof_prepared: bool = False
 
 
-# Cada entrada compromete estado y salidas en el mismo journal antes del ACK. El emisor reintenta las salidas
-# guardadas. El EOF es una foto local: la cola compartida puede entregar batches nuevos despues, incluso al reiniciar.
+# Cada entrada modifica estado y salidas en el mismo journal antes del ACK. El emisor reintenta las salidas
+# guardadas. La cola compartida puede entregar batches nuevos despues.
 class TextProcessor(ClientCleanup):
     def __init__(self, processor_id, open_text_queue, open_control_input, control_outputs, outputs,
                  classifier_amount, stop_words, recovery_log, *, max_pending_bytes=64 * 1024 * 1024,

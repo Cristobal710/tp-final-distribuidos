@@ -8,9 +8,10 @@ ENGLISH = "en"
 FRENCH = "fr"
 
 
-# Salida de Q3 y Q4 del Text processor: junta las palabras de cada batch y las manda al contador de palabras que le toca.
-# Cada mensaje lleva un id que sale del batch de entrada, el shard y el numero de mensaje, por ejemplo b7:t:w2.0, y las
-# palabras van ordenadas, asi un batch que se vuelve a procesar arma los mismos mensajes con los mismos ids.
+# Junta las palabras de cada batch y las manda al contador de palabras que le toca.
+# Cada mensaje lleva un id que sale del batch de entrada, el shard y el numero de mensaje, por ejemplo b7:t:w2.0 (Batch número 7, 
+# nodo textProccesor 't', shard 2, primer mensaje), y las palabras van ordenadas, 
+# asi un batch que se vuelve a procesar arma los mismos mensajes con los mismos ids.
 class WordsOutput:
 
     def __init__(self, queue_prefix, shard_queues, max_rows, max_bytes):

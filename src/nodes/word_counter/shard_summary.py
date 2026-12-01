@@ -17,7 +17,7 @@ def total_counts(rows):
     return counts
 
 
-# Resume lo que conto un shard recorriendo sus archivos de a uno, asi en memoria hay un solo archivo a la vez: va
+# Resume lo que contó un shard recorriendo sus archivos de a uno, asi en memoria hay un solo archivo a la vez: va
 # entregando las palabras compartidas (las que aparecen en ingles y en frances) y se queda con el top local.
 # El top local esta completo cuando se termino de recorrer shared_words.
 class ShardSummary:

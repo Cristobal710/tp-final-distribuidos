@@ -17,7 +17,7 @@ TOP_SIZE = int(os.environ["TOP_SIZE"])
 DATA_DIR = Path(os.environ["DATA_DIR"])
 
 
-# Levanta el Top 20 final, que recupera su estado del journal antes de consumir, y lo apaga limpio ante SIGTERM.
+# Levanta el Top 20 final, que recupera su estado del journal antes de consumir, y lo apaga al recibir SIGTERM.
 def main():
     heartbeat = start_node()
     top = Top20(
