@@ -51,7 +51,7 @@ class WordCounter(Stage):
         top_destination = f"{self._top_prefix}.{partition.shard_of(client_id, self._top_amount)}"
         outputs += self._outputs_of(client_id, top_destination, top_messages)
         self._buckets.delete(client_id)
-        logging.info(f"Cliente {client_id}: palabras compartidas y top local armados")
+        logging.info(f"Cliente {client_id}: palabras compartidas y top local preparados")
         return outputs
 
     # Borra los archivos temporales del cliente, si quedaron de un cierre interrumpido.

@@ -80,7 +80,7 @@ class StatusServer:
                 try:
                     payload = snapshot.read()
                 except Exception:
-                    logging.exception('Monitor status unavailable')
+                    logging.exception('Estado del monitor no disponible')
                     self.respond(503, {'error': 'status unavailable'})
                     return
                 self.respond(200, payload)
@@ -91,7 +91,7 @@ class StatusServer:
             do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = reject
 
             def log_message(self, fmt, *args):
-                logging.debug('Monitor status: ' + fmt, *args)
+                logging.debug('Estado del monitor: ' + fmt, *args)
 
         server = ThreadingHTTPServer((self.host, self._port), Handler)
         server.daemon_threads = True

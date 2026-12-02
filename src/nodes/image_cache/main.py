@@ -31,9 +31,9 @@ def main(argv=None):
     require_mount = os.environ.get('CACHE_REQUIRE_MOUNT', '1') != '0'
     created = CacheStorage.initialize(directory, require_mount=require_mount)
     if created:
-        logging.info('Initialized Q2 cache volume %s', directory)
+        logging.info('Volumen de cache Q2 inicializado: %s', directory)
     if args.initialize:
-        logging.info('Q2 cache volume is ready: %s', directory)
+        logging.info('Volumen de cache Q2 listo: %s', directory)
         return 0
     storage = CacheStorage(directory, require_mount=require_mount)
     cache_id = int(os.environ.get('IMAGE_CACHE_ID', '0'))
@@ -77,7 +77,7 @@ def main(argv=None):
         def watchdog():
             while not watchdog_stop.wait(min(1.0, watchdog_seconds / 4)):
                 if not service.healthy(watchdog_seconds):
-                    logging.critical('Cache state/transfer loop stopped making progress; exiting')
+                    logging.critical('El bucle de estado o transferencias de cache dejo de avanzar; se termina el proceso')
                     # Do not release the lock while a wedged file writer could still execute.
                     os._exit(1)
 
@@ -85,7 +85,7 @@ def main(argv=None):
             try:
                 election.run()
             except Exception:
-                logging.exception('Cache election failed')
+                logging.exception('Fallo la eleccion del lider de cache')
                 service.stop()
 
         election_thread = threading.Thread(target=election_loop, name='cache-election')

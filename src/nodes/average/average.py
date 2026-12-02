@@ -157,7 +157,7 @@ class Average(ClientCleanup):
         outputs = [dict(destination=f"comparator.{target}", msg_id=f"{self._origin}:{FINAL_KIND}",
                         body=message.decode("utf-8")) for target in range(len(self._comparator_queues))]
         self._commit(client_id, dict(type="DONE", gateway_id=state.gateway_id, outputs=outputs))
-        logging.info("Cliente %s: promedio Q5 final %s/%s", client_id, *average)
+        logging.info("Cliente %s: estadisticas finales Q5: %s palabras en %s articulos", client_id, *average)
 
     def _send_pending(self):
         while (item := self._outbox.peek()) is not None:

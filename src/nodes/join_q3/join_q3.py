@@ -31,5 +31,5 @@ class JoinQ3(Stage):
         messages = self._results.messages(internal.MsgType.RESULTS, client_id, gateway_id, rows, received,
                                           "q3:", f"{self._origin}:eof:q3")
         outputs = self._outputs_of(client_id, f"{self._results_prefix}.{gateway_id}", messages)
-        logging.info(f"Cliente {client_id}: Q3 en {len(outputs) - 1} mensajes")
+        logging.info(f"Cliente {client_id}: resultado Q3 preparado en {len(outputs) - 1} mensajes")
         return outputs

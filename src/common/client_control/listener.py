@@ -106,10 +106,10 @@ class ClientControlListener:
         client_id, done = value["client_id"], lambda: self._ack(ack)
         try:
             if kind == internal.MsgType.CLIENT_ABORT:
-                logging.info("Cliente %s: aborto recibido", client_id)
+                logging.info("Cliente %s: CLIENT_ABORT recibido", client_id)
                 self._on_abort(client_id, done)
             elif self._on_done is not None:
-                logging.info("Cliente %s: fin recibido", client_id)
+                logging.info("Cliente %s: CLIENT_DONE recibido", client_id)
                 self._on_done(client_id, message, done)
             else:
                 done()

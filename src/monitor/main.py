@@ -26,7 +26,7 @@ def _start_status_server(monitor):
     try:
         return StatusServer(monitor.status_snapshot, port=int(os.environ.get('MONITOR_STATUS_PORT', '9101'))).start()
     except Exception:
-        logging.exception('Monitor status endpoint unavailable; supervision continues')
+        logging.exception('Servidor de estado del monitor no disponible; la supervision continua')
         return None
 
 
@@ -51,7 +51,7 @@ def main():
             try:
                 status_server.close()
             except Exception:
-                logging.exception('Could not close monitor status endpoint')
+                logging.exception('No se pudo cerrar el servidor de estado del monitor')
         if not restart.close(timeout=30):
             logging.warning("Tiempo de cierre agotado; algun reinicio sigue sin confirmar")
         transport.close()

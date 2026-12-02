@@ -42,7 +42,7 @@ class GatewayStatus:
                 try:
                     publisher.send(body)
                 except Exception as error:
-                    logging.warning("Consulta Q2 pendiente: %s", error)
+                    logging.warning("Consulta de estado Q2 pendiente; se reintentara: %s", error)
                 waiter["event"].wait(self._retry_seconds)
         finally:
             with self._lock:

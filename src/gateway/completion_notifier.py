@@ -70,7 +70,7 @@ class CompletionNotifier:
                 try:
                     self._publishers[route].send(message)
                 except Exception as error:
-                    logging.warning("Control de %s pendiente para %s: %s", key[0], route, error)
+                    logging.warning("Cliente %s: control pendiente para %s; se reintentara: %s", key[0], route, error)
                     with self._lock:
                         self._retry_at[route] = time.monotonic() + self._retry_seconds
                         if key in self._pending:

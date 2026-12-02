@@ -67,7 +67,7 @@ class Monitor(Bully):
             }, now=now)
             self._status_published_at = now
         except Exception:
-            logging.exception('Could not publish monitor status; supervision continues')
+            logging.exception('No se pudo publicar el estado del monitor; la supervision continua')
 
     def start(self):
         super().start()

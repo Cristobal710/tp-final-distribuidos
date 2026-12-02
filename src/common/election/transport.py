@@ -32,7 +32,7 @@ class UdpTransport:
         try:
             self._socket.sendto(payload, (address, self._port))
         except OSError as e:
-            logging.debug("No se pudo mandar a %s: %s", name, e)
+            logging.debug("No se pudo enviar a %s: %s", name, e)
 
     def reply(self, address, payload):
         try:

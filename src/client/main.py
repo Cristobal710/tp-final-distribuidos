@@ -50,7 +50,7 @@ def rows_of(dataset, client):
                 return
             if sent.get(pattern, 0) == DATASET_ROWS_PER_PATTERN > 0:
                 continue
-            logging.info(f"Mandando {file_path}")
+            logging.info(f"Enviando {file_path}")
             for row in read_rows(local_path, columns, PARQUET_ROWS_PER_READ):
                 yield row
                 sent[pattern] = sent.get(pattern, 0) + 1

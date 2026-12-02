@@ -201,7 +201,7 @@ class Classifier(ClientCleanup):
                 record = self._prepare(source, kind, value, message)
                 self._log.append(client_id, record)
                 self._apply(client_id, record)
-                logging.info("Cliente %s: entrada %s/%s comprometida", client_id, source, value["msg_id"])
+                logging.info("Cliente %s: entrada %s/%s registrada en el journal", client_id, source, value["msg_id"])
                 ack()
                 self._finish_if_drained(client_id)
                 self._wake.set()

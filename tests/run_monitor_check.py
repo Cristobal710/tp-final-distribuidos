@@ -172,7 +172,7 @@ def main():
         assert not admissions(logs()), 'A healthy monitor was restarted during cold start or steady state'
         assert not started_changes(initial, stable, monitors), 'A healthy monitor process changed during steady state'
         leader = monitors[-1]
-        assert f'Grupo Bully: {leader} elegido' in logs(), 'Highest-priority monitor was not elected'
+        assert f'Grupo Bully: lider elegido: {leader}' in logs(), 'Highest-priority monitor was not elected'
 
         paused = owned[leader]
         command(['docker', 'kill', '--signal', 'STOP', paused])

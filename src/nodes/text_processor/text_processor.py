@@ -284,7 +284,7 @@ class TextProcessor(ClientCleanup):
         try:
             publisher.send(item.body)
         except Exception as error:
-            logging.warning("Salida de texto %s pendiente: %s", item.message_id, error)
+            logging.warning("Salida de texto %s pendiente; se reintentara: %s", item.message_id, error)
             self._stopping.wait(self._retry_seconds)
             return True
         with self._lock:

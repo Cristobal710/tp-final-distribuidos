@@ -112,7 +112,7 @@ class ImageCacheService:
                 if event == 'ready':
                     self._ready(True)
                 elif event == 'disconnected':
-                    logging.warning("Cache broker consumer disconnected: %s", value)
+                    logging.warning("Consumidor de cache desconectado de RabbitMQ: %s", value)
                     self._lease_stop.set()
                 elif event == 'message':
                     self._dispatch(*value)
@@ -171,7 +171,7 @@ class ImageCacheService:
                 try:
                     consumer.close()
                 except Exception:
-                    logging.exception("Cache consumer close failed")
+                    logging.exception("No se pudo cerrar el consumidor de cache")
             self._events.put(('disconnected', 'consumer stopped'))
 
     def _broker(self, work, action):
@@ -180,7 +180,7 @@ class ImageCacheService:
         try:
             work.consumer.run_in_consumer_thread(action)
         except Exception as error:
-            logging.warning("Cache ACK scheduling failed: %s", error)
+            logging.warning("No se pudo programar el ACK de cache: %s", error)
             self._lease_stop.set()
 
     def _release_work(self, work):
@@ -265,7 +265,7 @@ class ImageCacheService:
                 # SET's request is received; completion is only the later SET_OK.
                 work.acknowledge = None
         except ProtocolError as error:
-            logging.warning("Invalid cache request/marker: %s", error)
+            logging.warning("Solicitud o marcador de cache invalido: %s", error)
             if work.request is not None:
                 self._reply(work, cache_protocol.reply(work.request, 'ERROR', reason=str(error)[:256]))
             else:
@@ -309,7 +309,7 @@ class ImageCacheService:
             try:
                 publisher.close()
             except Exception:
-                logging.exception("Cache reply publisher close failed")
+                logging.exception("No se pudo cerrar el publicador de respuestas de cache")
         self._publishers.clear()
 
     def _completed(self, work, kind, future):
@@ -317,7 +317,7 @@ class ImageCacheService:
         try:
             result = future.result()
         except Exception as error:
-            logging.warning("Cache %s failed; requester retains unfinished work: %s", kind, error)
+            logging.warning("Fallo la operacion de cache %s; el solicitante conserva el trabajo pendiente: %s", kind, error)
             if kind == 'reply':
                 self._lease_stop.set()
         else:

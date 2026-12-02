@@ -176,7 +176,7 @@ class Bully:
         self._next_ping = now
         self._announce()
         if not was_leader:
-            logging.info("Grupo Bully: %s elegido", self._monitors[self._id])
+            logging.info("Grupo Bully: lider elegido: %s", self._monitors[self._id])
             if self._on_elected_callback is not None:
                 self._on_elected_callback()
 

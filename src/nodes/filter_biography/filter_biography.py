@@ -306,7 +306,7 @@ class FilterBiography(ClientCleanup):
             try:
                 publisher.send(item.body)
             except Exception as error:
-                logging.warning("Salida del filtro pendiente: %s", error)
+                logging.warning("Salida del filtro pendiente; se reintentara: %s", error)
                 self._wake.wait(self._retry_seconds)
                 return True
             with self._lock:

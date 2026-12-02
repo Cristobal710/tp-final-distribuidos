@@ -119,9 +119,9 @@ class Server:
                 if self._results is not None:
                     self._results.unregister(client_id)
                 if completed:
-                    self._notify(client_id, internal.encode_client_done(client_id, self._gateway_id), "fin")
+                    self._notify(client_id, internal.encode_client_done(client_id, self._gateway_id), "CLIENT_DONE")
                 else:
-                    self._notify(client_id, internal.encode_client_abort(client_id, self._gateway_id), "aborto")
+                    self._notify(client_id, internal.encode_client_abort(client_id, self._gateway_id), "CLIENT_ABORT")
 
     def _wait_results(self, client_id, client_socket, session):
         while not self._stopping:

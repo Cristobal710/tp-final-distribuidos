@@ -156,7 +156,7 @@ class Stage(ClientCleanup):
                 repeated = state is not None and msg_id in state.seen
                 if client_id in self._finished or repeated or state and (state.closing or state.closed):
                     if not repeated:
-                        logging.warning("Cliente %s: mensaje %s descartado, el cliente ya cerro", client_id, msg_id)
+                        logging.warning("Cliente %s: mensaje %s descartado; el cierre del cliente ya comenzo", client_id, msg_id)
                     ack()
                     return
                 if self._outbox.pending_bytes >= self._max_pending_bytes:

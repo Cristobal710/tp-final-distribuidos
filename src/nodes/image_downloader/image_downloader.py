@@ -474,7 +474,7 @@ class ImageDownloader(ClientCleanup):
             with self._lock:
                 if client_id not in self._finished:
                     raise
-            logging.info("Q2 %s/%s: el cliente ya no esta, se deja el trabajo", client_id, job_id)
+            logging.info("Cliente %s: trabajo Q2 %s omitido; el estado del cliente ya se cerro", client_id, job_id)
         return True
 
     def _drop_extra(self, client_id, state):

@@ -34,7 +34,7 @@ def make_handler(collector):
                     payload = collector.snapshot()
                     body = json.dumps(payload, allow_nan=False).encode()
                 except Exception:
-                    logging.exception('Could not create dashboard snapshot')
+                    logging.exception('No se pudo generar la instantanea del panel')
                     self.send_error(503, 'Snapshot unavailable')
                     return
                 self.send_response(200)
