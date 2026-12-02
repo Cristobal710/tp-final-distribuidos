@@ -3,7 +3,7 @@ import re
 import tempfile
 import unittest
 
-from generate_compose import COMPOSE_FILE, COUNT_KEYS, COUNTS_FILE, read_counts, render
+from generate_compose import COMPOSE_FILE, COUNT_KEYS, COUNTS_FILE, read_clients, read_counts, render
 
 BASE = {key: 2 for key in COUNT_KEYS} | {"JOIN_Q3_AMOUNT": 1, "TOP20_AMOUNT": 1}
 
@@ -26,7 +26,7 @@ class GenerateComposeTest(unittest.TestCase):
 
     def test_the_compose_of_the_repo_is_the_generated_one(self):
         with open(COMPOSE_FILE, encoding="utf-8") as file:
-            self.assertEqual(file.read(), render(read_counts(COUNTS_FILE)))
+            self.assertEqual(file.read(), render(read_counts(COUNTS_FILE), read_clients(COUNTS_FILE)))
 
     def test_changing_a_count_adds_the_instances_and_updates_every_service(self):
         compose = render(BASE | {"CLASSIFIER_AMOUNT": 3})
@@ -163,6 +163,72 @@ class GenerateComposeTest(unittest.TestCase):
             text = "".join(f"{key}=1\n" for key in sorted(COUNT_KEYS)[1:]) + f"{sorted(COUNT_KEYS)[0]}={value}\n"
             with self.assertRaises(ValueError):
                 read_counts(self.write_counts(text))
+
+
+class GenerateClientsTest(unittest.TestCase):
+
+    def setUp(self):
+        self.datasets = tempfile.mkdtemp()
+        for name in ("client_0", "client_1"):
+            os.mkdir(os.path.join(self.datasets, name))
+
+    def block(self, compose, name):
+        return compose.split(f"  {name}:\n", 1)[1].split("\n\n", 1)[0]
+
+    def clients(self, *entries, amount=None):
+        lines = [f"{key}=2" for key in sorted(COUNT_KEYS)] + [f"CLIENT_AMOUNT={len(entries) if amount is None else amount}"]
+        for index, (source, rows) in enumerate(entries):
+            lines += [f"CLIENT_{index}_DATA={source}", f"CLIENT_{index}_ROWS={rows}"]
+        path = os.path.join(tempfile.mkdtemp(), "nodes.env")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("\n".join(lines) + "\n")
+        return read_clients(path, self.datasets)
+
+    def test_by_default_there_is_one_client_that_downloads_everything_from_kaggle(self):
+        compose = render(BASE)
+        clients = [name for name in services_of(compose) if name.startswith("client_")]
+        self.assertEqual(clients, ["client_0"])
+        block = self.block(compose, "client_0")
+        self.assertIn("DATASET_ROWS_PER_PATTERN: 0", block)
+        self.assertNotIn("LOCAL_DATASET_DIR", block)
+        self.assertNotIn("./datasets", block)
+
+    def test_each_client_gets_its_own_source_rows_and_results(self):
+        compose = render(BASE, self.clients(("kaggle", 1000), ("client_0", 0), ("client_1", 5)))
+        self.assertEqual([name for name in services_of(compose) if name.startswith("client_")],
+                         ["client_0", "client_1", "client_2"])
+        kaggle, first, second = (self.block(compose, f"client_{index}") for index in range(3))
+        self.assertIn("DATASET_ROWS_PER_PATTERN: 1000", kaggle)
+        self.assertNotIn("LOCAL_DATASET_DIR", kaggle)
+        self.assertIn("LOCAL_DATASET_DIR: /datasets/client_0", first)
+        self.assertIn("- ./datasets:/datasets:ro", first)
+        self.assertIn("DATASET_ROWS_PER_PATTERN: 5", second)
+        self.assertIn("LOCAL_DATASET_DIR: /datasets/client_1", second)
+        for index in range(3):
+            self.assertIn(f"- ./results/client_{index}:/results", self.block(compose, f"client_{index}"))
+
+    def test_reads_each_client_from_the_env_next_to_the_node_counts(self):
+        self.assertEqual(self.clients(("client_1", 7), ("kaggle", 0)), [("client_1", 7), ("kaggle", 0)])
+
+    def test_clients_are_never_watched_or_killed(self):
+        compose = render(BASE, self.clients(("kaggle", 0), ("kaggle", 0), ("client_0", 0)))
+        nodes = re.search(r"^      WATCHED_NODES: (.*)$", compose, re.MULTILINE).group(1)
+        targets = re.search(r"CHAOS_TARGETS: \$\{CHAOS_TARGETS:-(.*)\}", compose).group(1)
+        self.assertNotIn("client_", nodes + targets)
+
+    def test_rejects_invalid_clients(self):
+        cases = ((0, [("kaggle", 0)]), ("dos", [("kaggle", 0)]), (2, [("kaggle", 0)]), (1, [("kaggle", 0), ("kaggle", 0)]),
+                 (1, [("kaggle", -1)]), (1, [("kaggle", "mil")]), (1, [("otro", 0)]), (1, [("../client_0", 0)]),
+                 (1, [("", 0)]))
+        for amount, entries in cases:
+            with self.subTest(amount=amount, entries=entries), self.assertRaises(ValueError):
+                self.clients(*entries, amount=amount)
+
+    def test_the_node_counts_ignore_the_client_keys(self):
+        path = os.path.join(tempfile.mkdtemp(), "nodes.env")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("".join(f"{key}=3\n" for key in COUNT_KEYS) + "CLIENT_AMOUNT=1\nCLIENT_0_DATA=kaggle\nCLIENT_0_ROWS=0\n")
+        self.assertEqual(read_counts(path), {key: 3 for key in COUNT_KEYS})
 
 
 if __name__ == "__main__":

@@ -52,6 +52,24 @@ Los contenedores siguen conectandose a `rabbitmq:5672` dentro de la red de Docke
 
 La cantidad de instancias de cada nodo se elige en `nodes.env`. `docker-compose.yaml` se genera a partir de ese archivo, así que no hay que editarlo a mano. `make up`, `make run` y `make run-subsets` lo regeneran solos, y `make compose` lo regenera sin levantar nada. Al bajar una cantidad, las instancias que sobran se borran al levantar de nuevo. `IMAGE_CACHE_AMOUNT` configura las réplicas de caché (3 por defecto), independientemente de `IMAGE_DOWNLOADER_AMOUNT`. Bully elige un líder y los monitores vigilan ambos grupos. Sigue habiendo un solo gateway.
 
+Los clientes también se eligen en `nodes.env`:
+
+| Variable | Qué define |
+|---|---|
+| `CLIENT_AMOUNT` | Cantidad de clientes (`client_0`, `client_1`, ...) |
+| `CLIENT_<n>_DATA` | De dónde saca los datos el cliente `n`: `kaggle` los baja del dataset de Wikimedia, y el nombre de una carpeta de `datasets/` (por ejemplo `client_0`) usa esos archivos locales |
+| `CLIENT_<n>_ROWS` | Filas que manda el cliente `n`. Con `kaggle` es el tope por idioma; con datos locales, el tope total. 0 manda todo |
+
+Cada cliente de 0 a `CLIENT_AMOUNT - 1` tiene que tener su `DATA` y su `ROWS`. Por ejemplo, un cliente con 1000 filas por idioma de Kaggle y otro con el subset `client_1`:
+
+```
+CLIENT_AMOUNT=2
+CLIENT_0_DATA=kaggle
+CLIENT_0_ROWS=1000
+CLIENT_1_DATA=client_1
+CLIENT_1_ROWS=0
+```
+
 ### Supervisión y apagado
 
 Los siguientes valores del host o `.env` se aplican solamente a los monitores:
@@ -137,7 +155,7 @@ opciones, incluyendo `--docker-socket` para un socket Unix alternativo.
 
 ### Validación de resultados
 
-`make expected`: calcula las 5 consultas directamente sobre los mismos archivos y filas que manda el cliente, sin pasar por el sistema, y las escribe en `results/expected/` junto con sus hashes. En una corrida reducida también baja las imágenes de Q2 y guarda su sha256; con el dataset completo no, porque son más de 300 mil descargas. Usa el mismo `DATASET_ROWS_PER_PATTERN` que el cliente, definido una sola vez en `x-dataset` del compose. Por defecto es 0 (dataset completo) y se puede cambiar desde el host, por ejemplo con `export DATASET_ROWS_PER_PATTERN=20000` antes de `make expected` y `make run`. Para comparar contra lo recién calculado: `make hashes EXPECTED=/results/expected`. Sin ese `EXPECTED`, una corrida reducida se compara contra el dataset completo y da `DIFIERE`.
+`make expected`: calcula las 5 consultas directamente sobre los mismos archivos y filas que manda el cliente, sin pasar por el sistema, y las escribe en `results/expected/` junto con sus hashes. En una corrida reducida también baja las imágenes de Q2 y guarda su sha256; con el dataset completo no, porque son más de 300 mil descargas. Usa `DATASET_ROWS_PER_PATTERN` del host, que tiene que coincidir con el `CLIENT_<n>_ROWS` del cliente a comparar en `nodes.env`. Por defecto es 0 (dataset completo) y se puede cambiar desde el host, por ejemplo con `export DATASET_ROWS_PER_PATTERN=20000` antes de `make expected`. Para comparar contra lo recién calculado: `make hashes EXPECTED=/results/expected`. Sin ese `EXPECTED`, una corrida reducida se compara contra el dataset completo y da `DIFIERE`.
 
 `make pack-expected`: comprime `results/expected/` en `expected/`, que es la carpeta versionada con los resultados esperados del dataset completo.
 
@@ -289,7 +307,7 @@ src/
 datasets/                 subsets propios elegidos a mano, uno por cliente
 expected/                 resultados esperados del dataset completo
 tests/                    tests
-nodes.env                 cantidad de instancias de cada nodo
+nodes.env                 cantidad de instancias de cada nodo y clientes con su origen de datos y filas
 docker-compose.yaml       generado a partir de nodes.env
 docker-compose.subsets.yaml  agrega client_1 y hace que cada cliente mande su subset
 ```
@@ -605,7 +623,7 @@ make run-subsets
 make hashes-subsets
 ```
 
-2. Dataset de Kaggle reducido a 100.000 filas por idioma:
+2. Dataset de Kaggle reducido a 100.000 filas por idioma, con `CLIENT_0_ROWS=100000` en `nodes.env`:
 
 ```
 export DATASET_ROWS_PER_PATTERN=100000

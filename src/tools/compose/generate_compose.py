@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -45,23 +46,7 @@ services:
 
 """
 
-FOOTER = """  client_0:
-    build:
-      context: ./src
-      dockerfile: client/Dockerfile
-    image: tp-client
-    container_name: client_0
-    depends_on:
-      - gateway
-    environment:
-      <<: *dataset
-      SERVER_HOST: gateway
-      MAX_BATCH_ROWS: 100
-      RESULT_DIR: /results
-    volumes:
-      - ./results/client_0:/results
-
-  expected:
+FOOTER = """  expected:
     profiles: [tools]
     build:
       context: ./src
@@ -105,22 +90,75 @@ COUNT_KEYS = {f"{name.upper()}_AMOUNT" for name, _, _ in NODES} | {"MONITOR_AMOU
 STATEFUL_NODES = ("classifier", "filter_biography", "image_downloader", "text_processor", "average", "comparator",
                   "word_counter", "join_q3", "top20")
 DOCKER_SOCKET = "/var/run/docker.sock"
+KAGGLE = "kaggle"
+DATASETS_DIR = os.path.join(ROOT, "datasets")
+DEFAULT_CLIENTS = [(KAGGLE, 0)]
+CLIENT_KEY = re.compile(r"CLIENT_AMOUNT|CLIENT_\d+_(DATA|ROWS)")
 
 
-def read_counts(path):
-    counts = {}
+def read_env(path):
+    values = {}
     with open(path, encoding="utf-8") as file:
         for line in file:
             line = line.strip()
             if line and not line.startswith("#"):
                 key, _, value = line.partition("=")
-                counts[key.strip()] = value.strip()
+                values[key.strip()] = value.strip()
+    return values
+
+
+def read_counts(path):
+    counts = {key: value for key, value in read_env(path).items() if not CLIENT_KEY.fullmatch(key)}
     if set(counts) != COUNT_KEYS:
         raise ValueError(f"nodes.env tiene que definir exactamente {sorted(COUNT_KEYS)}")
     for key, value in counts.items():
         if not value.isdigit() or int(value) < 1:
             raise ValueError(f"{key} tiene que ser un entero mayor a 0: {value!r}")
     return {key: int(value) for key, value in counts.items()}
+
+
+def read_clients(path, datasets_dir=DATASETS_DIR):
+    values = {key: value for key, value in read_env(path).items() if CLIENT_KEY.fullmatch(key)}
+    amount = values.get("CLIENT_AMOUNT", "")
+    if not amount.isdigit() or int(amount) < 1:
+        raise ValueError(f"CLIENT_AMOUNT tiene que ser un entero mayor a 0: {amount!r}")
+    amount = int(amount)
+    keys = {"CLIENT_AMOUNT"} | {f"CLIENT_{index}_{field}" for index in range(amount) for field in ("DATA", "ROWS")}
+    if set(values) != keys:
+        raise ValueError(f"nodes.env tiene que definir CLIENT_<n>_DATA y CLIENT_<n>_ROWS para cada cliente, "
+                         f"de 0 a {amount - 1}")
+    clients = []
+    for index in range(amount):
+        source, rows = values[f"CLIENT_{index}_DATA"], values[f"CLIENT_{index}_ROWS"]
+        if not rows.isdigit():
+            raise ValueError(f"CLIENT_{index}_ROWS tiene que ser un entero mayor o igual a 0: {rows!r}")
+        if source != KAGGLE and (not source or not source.replace("_", "").replace("-", "").isalnum()
+                                 or not os.path.isdir(os.path.join(datasets_dir, source))):
+            raise ValueError(f"CLIENT_{index}_DATA tiene que ser {KAGGLE} o una carpeta de datasets/: {source!r}")
+        clients.append((source, int(rows)))
+    return clients
+
+
+def client_service(index, source, rows):
+    local = source != KAGGLE
+    return (f"  client_{index}:\n"
+            f"    build:\n"
+            f"      context: ./src\n"
+            f"      dockerfile: client/Dockerfile\n"
+            f"    image: tp-client\n"
+            f"    container_name: client_{index}\n"
+            f"    depends_on:\n"
+            f"      - gateway\n"
+            f"    environment:\n"
+            f"      SERVER_HOST: gateway\n"
+            f"      MAX_BATCH_ROWS: 100\n"
+            f"      RESULT_DIR: /results\n"
+            f"      DATASET_ROWS_PER_PATTERN: {rows}\n"
+            + (f"      LOCAL_DATASET_DIR: /datasets/{source}\n" if local else "")
+            + f"    volumes:\n"
+            f"      - ./results/client_{index}:/results\n"
+            + ("      - ./datasets:/datasets:ro\n" if local else "")
+            + "\n")
 
 
 def service(name, index, amounts, extra, counts):
@@ -188,7 +226,7 @@ def chaos_service(targets):
             f"      - {DOCKER_SOCKET}:{DOCKER_SOCKET}\n\n")
 
 
-def render(counts):
+def render(counts, clients=DEFAULT_CLIENTS):
     header = HEADER
     for key in ("CLASSIFIER_AMOUNT", "FILTER_BIOGRAPHY_AMOUNT", "IMAGE_DOWNLOADER_AMOUNT", "COMPARATOR_AMOUNT"):
         header = header.replace(f"{{{key}}}", str(counts[key]))
@@ -203,12 +241,13 @@ def render(counts):
     header = header.replace("{CLIENT_CONTROL_NODES}", ",".join(subscribers))
     monitor_names = [f"monitor_{index}" for index in range(counts["MONITOR_AMOUNT"])]
     monitors = "".join(monitor_service(index, counts, watched) for index in range(counts["MONITOR_AMOUNT"]))
-    return header + services + monitors + chaos_service(watched + monitor_names) + FOOTER
+    client_services = "".join(client_service(index, source, rows) for index, (source, rows) in enumerate(clients))
+    return header + services + monitors + chaos_service(watched + monitor_names) + client_services + FOOTER
 
 
 def main():
     try:
-        compose = render(read_counts(COUNTS_FILE))
+        compose = render(read_counts(COUNTS_FILE), read_clients(COUNTS_FILE))
     except ValueError as e:
         print(e, file=sys.stderr)
         return 1
