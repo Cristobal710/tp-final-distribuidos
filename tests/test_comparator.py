@@ -297,5 +297,37 @@ class ComparatorTest(unittest.TestCase):
         self.assertEqual((self.input.acks, self.averages.acks), (1, 1))
 
 
+    def abort(self, client="c1"):
+        done = Mock()
+        self.worker.abort(client, done)
+        self.input.pump()
+        done.assert_called_once()
+
+    def test_an_aborted_client_drops_its_pending_candidates_and_never_answers(self):
+        self.send(5, 1)
+        self.send(9, client="c2")
+        self.abort()
+        self.assertEqual(set(self.worker._clients), {"c2"})
+        self.average(4, 2)
+        self.send(7)
+        self.eof("text_processor_0")
+        self.eof("text_processor_1")
+        self.assertEqual(self.result_rows(), [])
+        self.assertEqual(self.averages.acks, 1)
+        self.restart()
+        self.assertEqual(set(self.worker._clients), {"c2"})
+        self.assertIn("c1", self.worker._finished)
+
+    def test_a_drain_scheduled_before_the_abort_does_nothing(self):
+        self.send(5, 1)
+        self.send(6)
+        self.average(4, 2, pump=False)
+        self.worker.abort("c1", Mock())
+        self.input.pump()
+        self.averages.pump()
+        self.assertEqual(self.worker._clients, {})
+        self.assertEqual(self.result_rows(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

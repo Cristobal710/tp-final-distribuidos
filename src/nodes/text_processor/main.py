@@ -5,6 +5,7 @@ import sys
 
 from nltk.corpus import stopwords
 
+from common.client_control import listen_client_control
 from common.heartbeat import HeartbeatServer
 from common.heartbeat.heartbeat_server import OK, RECOVERING
 from common.middleware import MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ, declare_control_queues
@@ -83,9 +84,11 @@ def main():
         recovered=lambda: heartbeat.set_state(OK),
     )
     signal.signal(signal.SIGTERM, lambda signum, frame: processor.stop())
+    client_control = listen_client_control(heartbeat, processor.abort, processor._fail, processor.client_done)
     try:
         processor.run()
     finally:
+        client_control.close()
         processor.close()
         heartbeat.stop()
     return 0

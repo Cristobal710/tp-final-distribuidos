@@ -5,6 +5,7 @@ import sys
 from functools import partial
 from pathlib import Path
 
+from common.client_control import listen_client_control
 from common.heartbeat import HeartbeatServer
 from common.heartbeat.heartbeat_server import OK, RECOVERING
 from common.middleware import (MessageMiddlewareExchangeRabbitMQ, MessageMiddlewareQueueRabbitMQ,
@@ -67,7 +68,11 @@ def main():
         )
         signal.signal(signal.SIGTERM, lambda signum, frame: worker.stop())
         signal.signal(signal.SIGINT, lambda signum, frame: worker.stop())
-        worker.run()
+        client_control = listen_client_control(heartbeat, worker.abort, worker._fail, worker.client_done)
+        try:
+            worker.run()
+        finally:
+            client_control.close()
     finally:
         if cache is not None:
             cache.close()

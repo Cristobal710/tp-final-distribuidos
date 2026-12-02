@@ -3,6 +3,7 @@ import logging
 import threading
 from dataclasses import dataclass, field
 
+from common.client_control.cleanup import ClientCleanup
 from common.protocol import external, internal, q2
 from common.publisher.output_queue import OutputQueue
 
@@ -21,7 +22,7 @@ class _ClientState:
     closing: bool = False
 
 
-class FilterBiography:
+class FilterBiography(ClientCleanup):
     def __init__(self, filter_id, open_bio_queue, open_control_input, image_queue,
                  open_results_queue, recovery_log, *, max_rows=200, max_bytes=1048576,
                  max_pending_bytes=64 * 1024 * 1024, results_prefix="resultados",
@@ -112,6 +113,9 @@ class FilterBiography:
 
     def close(self):
         self.stop()
+
+    def client_done(self, client_id, message, done):
+        self._receive(message, done, control=True)
 
     def _fail(self, error):
         self._error = error

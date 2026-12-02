@@ -49,9 +49,11 @@ class OutputQueue:
             key = client_id, record["msg_id"], record["destination"]
             self._remove(key)
         elif record["type"] == "CLIENT_DONE" and self._retire_on_client_done:
-            for key in list(self._pending):
-                if key[0] == client_id:
-                    self._remove(key)
+            self.discard(client_id)
+
+    def discard(self, client_id):
+        for key in [key for key in self._pending if key[0] == client_id]:
+            self._remove(key)
 
     def _remove(self, key):
         item = self._pending.pop(key)

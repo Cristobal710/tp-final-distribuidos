@@ -34,6 +34,7 @@ services:
       IMAGE_DOWNLOADER_AMOUNT: 2
       COMPARATOR_AMOUNT: 2
       IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
+      CLIENT_CONTROL_NODES: classifier_0,classifier_1,filter_biography_0,filter_biography_1,image_downloader_0,image_downloader_1,text_processor_0,text_processor_1,average_0,average_1,comparator_0,comparator_1,word_counter_0,word_counter_1,join_q3_0,join_q3_1,top20_0,top20_1
 
   classifier_0:
     build:

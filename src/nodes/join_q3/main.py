@@ -18,7 +18,7 @@ MAX_BATCH_ROWS = int(os.environ["MAX_BATCH_ROWS"])
 MAX_BATCH_BYTES = int(os.environ["MAX_BATCH_BYTES"])
 
 
-# Levanta el Join Q3, que recupera su estado del journal antes de consumir, y lo apaga limpio ante SIGTERM.
+# Levanta el Join Q3, que recupera su estado del journal antes de consumir, y lo apaga al recibir SIGTERM.
 def main():
     heartbeat = start_node()
     join = JoinQ3(

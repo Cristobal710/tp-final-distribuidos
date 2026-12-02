@@ -2,9 +2,7 @@ from common.batching import chunk_rows
 from common.protocol import external, internal
 
 
-# Arma los mensajes que un nodo manda al cerrar un cliente: filas ya serializadas partidas en mensajes con id, seguidas
-# del EOF con su id que cuenta cuantos mensajes salieron. Si se pasa query, los mensajes y el EOF son de esa consulta.
-# Sin topes, todas las filas van en un solo mensaje.
+# Arma los mensajes que un nodo manda al cerrar un cliente.
 class RowOutputs:
 
     def __init__(self, origin, max_rows=None, max_bytes=None, query=None):

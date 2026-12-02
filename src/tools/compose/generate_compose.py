@@ -41,6 +41,7 @@ services:
       IMAGE_DOWNLOADER_AMOUNT: {IMAGE_DOWNLOADER_AMOUNT}
       COMPARATOR_AMOUNT: {COMPARATOR_AMOUNT}
       IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
+      CLIENT_CONTROL_NODES: {CLIENT_CONTROL_NODES}
 
 """
 
@@ -101,6 +102,8 @@ NODES = [
     ("top20", ["WORD_COUNTER_AMOUNT"], ""),
 ]
 COUNT_KEYS = {f"{name.upper()}_AMOUNT" for name, _, _ in NODES} | {"MONITOR_AMOUNT"}
+STATEFUL_NODES = ("classifier", "filter_biography", "image_downloader", "text_processor", "average", "comparator",
+                  "word_counter", "join_q3", "top20")
 DOCKER_SOCKET = "/var/run/docker.sock"
 
 
@@ -121,8 +124,7 @@ def read_counts(path):
 
 
 def service(name, index, amounts, extra, counts):
-    if name in ("classifier", "filter_biography", "image_downloader", "text_processor", "average", "comparator",
-                "word_counter", "join_q3", "top20"):
+    if name in STATEFUL_NODES:
         extra += "      DATA_DIR: /data\n"
         if name in ("classifier", "filter_biography", "image_downloader", "text_processor", "word_counter", "join_q3",
                     "top20"):
@@ -197,6 +199,8 @@ def render(counts):
     ]
     services = "".join(service(name, index, amounts, extra, counts) for name, index, amounts, extra in instances)
     watched = [f"{name}_{index}" for name, index, _, _ in instances]
+    subscribers = [f"{name}_{index}" for name, index, _, _ in instances if name in STATEFUL_NODES]
+    header = header.replace("{CLIENT_CONTROL_NODES}", ",".join(subscribers))
     monitor_names = [f"monitor_{index}" for index in range(counts["MONITOR_AMOUNT"])]
     monitors = "".join(monitor_service(index, counts, watched) for index in range(counts["MONITOR_AMOUNT"]))
     return header + services + monitors + chaos_service(watched + monitor_names) + FOOTER

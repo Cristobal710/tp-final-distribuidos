@@ -3,6 +3,7 @@ import threading
 from dataclasses import dataclass, field
 
 from common.batching import chunk_rows
+from common.client_control.cleanup import ClientCleanup
 from common.eof.id_tracker import IdTracker
 from common.protocol import external, internal
 from common.publisher.output_queue import OutputQueue
@@ -25,7 +26,7 @@ class _ClientState:
     done: bool = False
 
 
-class Comparator:
+class Comparator(ClientCleanup):
 
     def __init__(self, comparator_id, input_queue, average_input, open_results_queue, text_processor_amount,
                  max_rows, max_bytes, recovery_log, *, recovered=None):
@@ -84,6 +85,16 @@ class Comparator:
     def stop(self):
         self._stopping = True
         self._input_queue.stop_consuming()
+
+    def _clean_in_node(self, client_id, reason, done):
+        def clean():
+            self._drop_client(client_id, reason)
+            done()
+        self._input_queue.run_in_consumer_thread(clean)
+
+    def _drop_extra(self, client_id, state):
+        self._upstream.forget(client_id)
+        self._draining.discard(client_id)
 
     def close(self):
         self._stopping = True

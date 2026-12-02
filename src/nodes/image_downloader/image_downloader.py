@@ -6,6 +6,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from common.client_control.cleanup import ClientCleanup
 from common.protocol import external, internal, q2, q2_stream
 from cache_client import CacheUnavailable
 from download import DownloadCancelled, DownloadError
@@ -38,7 +39,7 @@ class _ClientState:
     unsettled_requests: set = field(default_factory=set)
 
 
-class ImageDownloader:
+class ImageDownloader(ClientCleanup):
     def __init__(self, downloader_id, open_input_queue, open_control_input, open_results_queue,
                  download_image, recovery_log, image_store, *, cache, open_marker_queue,
                  max_pending_batches=2, results_prefix="resultados", recovered=None,
@@ -469,7 +470,21 @@ class ImageDownloader:
         except CacheUnavailable as error:
             logging.warning("Q2 %s/%s pendiente: %s", client_id, job_id, error)
             job.retry_at = self._clock() + self._retry_seconds
+        except Exception:
+            with self._lock:
+                if client_id not in self._finished:
+                    raise
+            logging.info("Q2 %s/%s: el cliente ya no esta, se deja el trabajo", client_id, job_id)
         return True
+
+    def _drop_extra(self, client_id, state):
+        if state is not None:
+            live = {job.raw["path"] for other in self._clients.values() for job in other.jobs.values()
+                    if job.raw is not None and not job.settled}
+            for job in state.jobs.values():
+                if job.raw is not None and job.raw["path"] not in live:
+                    self._images.delete(job.raw)
+        self._wake.set()
 
     def _work_loop(self):
         try:

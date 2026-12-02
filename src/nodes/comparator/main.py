@@ -3,6 +3,7 @@ import os
 import signal
 import sys
 
+from common.client_control import listen_client_control
 from common.heartbeat import HeartbeatServer
 from common.heartbeat.heartbeat_server import OK, RECOVERING
 from common.middleware import MessageMiddlewareQueueRabbitMQ
@@ -53,6 +54,7 @@ def main():
             JsonlRecoveryLog(os.environ["DATA_DIR"]), recovered=lambda: heartbeat.set_state(OK),
         )
         connections.append(worker)
+        connections.append(listen_client_control(heartbeat, worker.abort, lambda error: worker.stop()))
         signal.signal(signal.SIGTERM, lambda signum, frame: worker.stop())
         worker.run()
     finally:

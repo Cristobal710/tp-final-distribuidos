@@ -233,3 +233,31 @@ class TextProcessorRecoveryTest(unittest.TestCase):
             self.assertEqual(self.received(), [])
             with self.assertRaises(ValueError):
                 output.prepare_batch("c1", 0, value, None)
+
+    def test_an_aborted_client_is_forgotten_its_outputs_dropped_and_it_survives_a_restart(self):
+        self.deliver(texts())
+        self.deliver(texts(client="c2"))
+        done = Mock()
+        self.worker.abort("c1", done)
+        done.assert_called_once()
+        self.worker.drain()
+        self.assertTrue(self.received())
+        self.assertEqual({value["client_id"] for value in self.received()}, {"c2"})
+        self.deliver(texts(batch=1)).assert_called_once()
+        self.assertEqual(set(self.worker._clients), {"c2"})
+        self.worker = self.make()
+        self.assertIn("c1", self.worker._finished)
+        self.assertEqual(set(self.worker._clients), {"c2"})
+
+    def test_the_end_of_a_client_deletes_its_journal_and_ignores_what_arrives_later(self):
+        self.deliver(texts())
+        self.worker.drain()
+        done = Mock()
+        self.worker.client_done("c1", internal.encode_client_done("c1", 0), done)
+        done.assert_called_once()
+        self.assertEqual(list(JsonlRecoveryLog(Path(self.directory.name) / "tp0").recover()), [("c1", None)])
+        before = len(self.received())
+        self.deliver(texts()).assert_called_once()
+        self.worker.drain()
+        self.assertEqual(len(self.received()), before)
+        self.assertEqual(self.make()._clients, {})

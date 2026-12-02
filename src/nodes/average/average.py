@@ -1,6 +1,7 @@
 import logging
 from dataclasses import dataclass, field
 
+from common.client_control.cleanup import ClientCleanup
 from common.eof.id_tracker import IdTracker
 from common.protocol import external, internal
 from common.publisher.output_queue import OutputQueue
@@ -18,7 +19,7 @@ class _ClientState:
 
 
 # Junta resultados parciales de los articulos para calcular el promedio, se comunica con el comparator una vez que recibe el EOF
-class Average:
+class Average(ClientCleanup):
 
     def __init__(self, average_id, input_queue, comparator_queues, text_processor_amount, recovery_log, *,
                  recovered=None):
@@ -62,6 +63,15 @@ class Average:
     def stop(self):
         self._stopping = True
         self._input_queue.stop_consuming()
+
+    def _clean_in_node(self, client_id, reason, done):
+        def clean():
+            self._drop_client(client_id, reason)
+            done()
+        self._input_queue.run_in_consumer_thread(clean)
+
+    def _drop_extra(self, client_id, state):
+        self._upstream.forget(client_id)
 
     def close(self):
         for queue in self._comparator_queues:

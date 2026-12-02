@@ -166,6 +166,49 @@ class ClassifierRecoveryTest(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertIsNone(rebooted._error)
 
+    def test_an_aborted_client_is_forgotten_and_its_pending_outputs_are_dropped(self):
+        worker = self.worker()
+        self.deliver(worker, self.batch())
+        done = Mock()
+        worker.abort("c", done)
+        done.assert_called_once_with()
+        self.drain(worker)
+        self.assertEqual(worker._text_queue.sent, [])
+        self.deliver(worker, self.batch(1)).assert_called_once_with()
+        self.assertEqual(worker._clients, {})
+        self.assertEqual(list(JsonlRecoveryLog(self.directory.name).recover()), [("c", None)])
+        self.assertIn("c", self.worker()._finished)
+
+    def test_the_end_of_a_client_waits_for_its_pending_outputs_and_then_deletes_its_journal(self):
+        worker = self.worker()
+        self.deliver(worker, self.batch())
+        done = Mock()
+        worker.client_done("c", internal.encode_client_done("c", 0), done)
+        done.assert_called_once_with()
+        self.assertTrue(worker._clients["c"].closing)
+        self.assertNotIn("c", worker._finished)
+        self.drain(worker)
+        self.assertEqual(len(worker._text_queue.data()), 1)
+        self.assertIn("c", worker._finished)
+        self.assertEqual(list(JsonlRecoveryLog(self.directory.name).recover()), [("c", None)])
+        self.deliver(worker, self.batch(1)).assert_called_once_with()
+        self.assertEqual(worker._clients, {})
+
+    def test_an_output_sent_while_its_client_was_aborted_is_not_confirmed(self):
+        worker = self.worker()
+        self.deliver(worker, self.batch())
+        aborted = threading.Event()
+        worker._text_queue.send = lambda body: (worker.abort("c", Mock()), aborted.set())
+        sender = threading.Thread(target=worker._send_outputs)
+        sender.start()
+        self.assertTrue(aborted.wait(3))
+        worker._stopping.wait(0.3)
+        worker.stop()
+        sender.join(3)
+        self.assertFalse(sender.is_alive())
+        self.assertIsNone(worker._error)
+        self.assertIsNone(worker._outbox.peek())
+
 
 if __name__ == "__main__":
     unittest.main()

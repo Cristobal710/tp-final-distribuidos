@@ -8,7 +8,7 @@ from q3q4.stage import Stage
 from shard_summary import ShardSummary
 
 
-# Cuenta las palabras de su shard: guarda en el journal lo que le llega de los Text processor y, cuando terminaron los
+# Cuenta las palabras de su shard, guardando en el journal lo que le llega de los Text processor y, cuando terminaron los
 # datos de un cliente, los reparte de a un archivo temporal por bucket, procesa los archivos de a uno y manda las
 # palabras compartidas al Join Q3 y su top local al Top 20 final.
 class WordCounter(Stage):
