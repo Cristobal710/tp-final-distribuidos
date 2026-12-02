@@ -10,6 +10,8 @@ Cada nodo de caché verifica el volumen compartido `.state/q2_cache` al arrancar
 
 `make down`: detiene los contenedores y libera los recursos asociados.
 
+`make clean`: detiene los contenedores y elimina por completo `.state`, incluidos los journals de recuperacion y la cache de imagenes. Usar entre ejecuciones para empezar sin estado anterior, por ejemplo despues de cambiar la cantidad de replicas.
+
 `make logs`: sigue los logs de todos los contenedores.
 
 `make test`: corre los tests dentro de un contenedor.

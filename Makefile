@@ -31,6 +31,12 @@ down:
 	docker compose -f docker-compose.yaml --profile chaos down
 .PHONY: down
 
+clean: down
+	@if [ -e "$(CURDIR)/.state" ] || [ -L "$(CURDIR)/.state" ]; then \
+		MSYS_NO_PATHCONV=1 docker run --rm --user 0:0 --volume "$(CURDIR):/repo" --entrypoint rm tp-rabbitmq -rf -- /repo/.state; \
+	fi
+.PHONY: clean
+
 chaos: compose
 	docker compose -f docker-compose.yaml --profile chaos up --build --detach chaos_monkey
 	docker logs --follow chaos_monkey

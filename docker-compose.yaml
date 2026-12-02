@@ -29,10 +29,10 @@ services:
         condition: service_healthy
     environment:
       GATEWAY_ID: 0
-      CLASSIFIER_AMOUNT: 5
-      FILTER_BIOGRAPHY_AMOUNT: 5
-      IMAGE_DOWNLOADER_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
+      CLASSIFIER_AMOUNT: 2
+      FILTER_BIOGRAPHY_AMOUNT: 2
+      IMAGE_DOWNLOADER_AMOUNT: 2
+      COMPARATOR_AMOUNT: 2
       IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
 
   classifier_0:
@@ -46,7 +46,7 @@ services:
     environment:
       CLASSIFIER_ID: 0
       HEARTBEAT_NAME: classifier_0
-      CLASSIFIER_AMOUNT: 5
+      CLASSIFIER_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
@@ -63,62 +63,11 @@ services:
     environment:
       CLASSIFIER_ID: 1
       HEARTBEAT_NAME: classifier_1
-      CLASSIFIER_AMOUNT: 5
+      CLASSIFIER_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
       - ./.state/classifier_1:/data
-
-  classifier_2:
-    build:
-      context: ./src
-      dockerfile: nodes/classifier/Dockerfile
-    container_name: classifier_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      CLASSIFIER_ID: 2
-      HEARTBEAT_NAME: classifier_2
-      CLASSIFIER_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/classifier_2:/data
-
-  classifier_3:
-    build:
-      context: ./src
-      dockerfile: nodes/classifier/Dockerfile
-    container_name: classifier_3
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      CLASSIFIER_ID: 3
-      HEARTBEAT_NAME: classifier_3
-      CLASSIFIER_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/classifier_3:/data
-
-  classifier_4:
-    build:
-      context: ./src
-      dockerfile: nodes/classifier/Dockerfile
-    container_name: classifier_4
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      CLASSIFIER_ID: 4
-      HEARTBEAT_NAME: classifier_4
-      CLASSIFIER_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/classifier_4:/data
 
   filter_biography_0:
     build:
@@ -131,7 +80,7 @@ services:
     environment:
       FILTER_BIOGRAPHY_ID: 0
       HEARTBEAT_NAME: filter_biography_0
-      FILTER_BIOGRAPHY_AMOUNT: 5
+      FILTER_BIOGRAPHY_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
@@ -148,62 +97,11 @@ services:
     environment:
       FILTER_BIOGRAPHY_ID: 1
       HEARTBEAT_NAME: filter_biography_1
-      FILTER_BIOGRAPHY_AMOUNT: 5
+      FILTER_BIOGRAPHY_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
       - ./.state/filter_biography_1:/data
-
-  filter_biography_2:
-    build:
-      context: ./src
-      dockerfile: nodes/filter_biography/Dockerfile
-    container_name: filter_biography_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      FILTER_BIOGRAPHY_ID: 2
-      HEARTBEAT_NAME: filter_biography_2
-      FILTER_BIOGRAPHY_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/filter_biography_2:/data
-
-  filter_biography_3:
-    build:
-      context: ./src
-      dockerfile: nodes/filter_biography/Dockerfile
-    container_name: filter_biography_3
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      FILTER_BIOGRAPHY_ID: 3
-      HEARTBEAT_NAME: filter_biography_3
-      FILTER_BIOGRAPHY_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/filter_biography_3:/data
-
-  filter_biography_4:
-    build:
-      context: ./src
-      dockerfile: nodes/filter_biography/Dockerfile
-    container_name: filter_biography_4
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      FILTER_BIOGRAPHY_ID: 4
-      HEARTBEAT_NAME: filter_biography_4
-      FILTER_BIOGRAPHY_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/filter_biography_4:/data
 
   image_downloader_0:
     build:
@@ -216,7 +114,7 @@ services:
     environment:
       IMAGE_DOWNLOADER_ID: 0
       HEARTBEAT_NAME: image_downloader_0
-      IMAGE_DOWNLOADER_AMOUNT: 5
+      IMAGE_DOWNLOADER_AMOUNT: 2
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
       DATA_DIR: /data
@@ -235,70 +133,13 @@ services:
     environment:
       IMAGE_DOWNLOADER_ID: 1
       HEARTBEAT_NAME: image_downloader_1
-      IMAGE_DOWNLOADER_AMOUNT: 5
+      IMAGE_DOWNLOADER_AMOUNT: 2
       DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
       IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
       - ./.state/image_downloader_1:/data
-
-  image_downloader_2:
-    build:
-      context: ./src
-      dockerfile: nodes/image_downloader/Dockerfile
-    container_name: image_downloader_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      IMAGE_DOWNLOADER_ID: 2
-      HEARTBEAT_NAME: image_downloader_2
-      IMAGE_DOWNLOADER_AMOUNT: 5
-      DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
-      IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/image_downloader_2:/data
-
-  image_downloader_3:
-    build:
-      context: ./src
-      dockerfile: nodes/image_downloader/Dockerfile
-    container_name: image_downloader_3
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      IMAGE_DOWNLOADER_ID: 3
-      HEARTBEAT_NAME: image_downloader_3
-      IMAGE_DOWNLOADER_AMOUNT: 5
-      DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
-      IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/image_downloader_3:/data
-
-  image_downloader_4:
-    build:
-      context: ./src
-      dockerfile: nodes/image_downloader/Dockerfile
-    container_name: image_downloader_4
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      IMAGE_DOWNLOADER_ID: 4
-      HEARTBEAT_NAME: image_downloader_4
-      IMAGE_DOWNLOADER_AMOUNT: 5
-      DOWNLOAD_INTERVAL_SECONDS: ${DOWNLOAD_INTERVAL_SECONDS:-0}
-      IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/image_downloader_4:/data
 
   image_cache_0:
     build:
@@ -311,8 +152,8 @@ services:
     environment:
       IMAGE_CACHE_ID: 0
       HEARTBEAT_NAME: image_cache_0
-      IMAGE_CACHE_AMOUNT: 3
-      IMAGE_DOWNLOADER_AMOUNT: 5
+      IMAGE_CACHE_AMOUNT: 2
+      IMAGE_DOWNLOADER_AMOUNT: 2
       CACHE_DATA_DIR: /data/cache
       CACHE_REQUIRE_MOUNT: 1
       CACHE_ELECTION_PORT: 9001
@@ -332,29 +173,8 @@ services:
     environment:
       IMAGE_CACHE_ID: 1
       HEARTBEAT_NAME: image_cache_1
-      IMAGE_CACHE_AMOUNT: 3
-      IMAGE_DOWNLOADER_AMOUNT: 5
-      CACHE_DATA_DIR: /data/cache
-      CACHE_REQUIRE_MOUNT: 1
-      CACHE_ELECTION_PORT: 9001
-      IMAGE_TRANSFER_PORT: 9100
-      IMAGE_DISK_RESERVE_BYTES: ${IMAGE_DISK_RESERVE_BYTES:-67108864}
-    volumes:
-      - ./.state/q2_cache:/data/cache
-
-  image_cache_2:
-    build:
-      context: ./src
-      dockerfile: nodes/image_cache/Dockerfile
-    container_name: image_cache_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      IMAGE_CACHE_ID: 2
-      HEARTBEAT_NAME: image_cache_2
-      IMAGE_CACHE_AMOUNT: 3
-      IMAGE_DOWNLOADER_AMOUNT: 5
+      IMAGE_CACHE_AMOUNT: 2
+      IMAGE_DOWNLOADER_AMOUNT: 2
       CACHE_DATA_DIR: /data/cache
       CACHE_REQUIRE_MOUNT: 1
       CACHE_ELECTION_PORT: 9001
@@ -374,11 +194,11 @@ services:
     environment:
       TEXT_PROCESSOR_ID: 0
       HEARTBEAT_NAME: text_processor_0
-      TEXT_PROCESSOR_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
-      WORD_COUNTER_AMOUNT: 5
-      AVERAGE_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
+      TEXT_PROCESSOR_AMOUNT: 2
+      CLASSIFIER_AMOUNT: 2
+      WORD_COUNTER_AMOUNT: 2
+      AVERAGE_AMOUNT: 2
+      COMPARATOR_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
@@ -395,78 +215,15 @@ services:
     environment:
       TEXT_PROCESSOR_ID: 1
       HEARTBEAT_NAME: text_processor_1
-      TEXT_PROCESSOR_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
-      WORD_COUNTER_AMOUNT: 5
-      AVERAGE_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
+      TEXT_PROCESSOR_AMOUNT: 2
+      CLASSIFIER_AMOUNT: 2
+      WORD_COUNTER_AMOUNT: 2
+      AVERAGE_AMOUNT: 2
+      COMPARATOR_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
       - ./.state/text_processor_1:/data
-
-  text_processor_2:
-    build:
-      context: ./src
-      dockerfile: nodes/text_processor/Dockerfile
-    container_name: text_processor_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      TEXT_PROCESSOR_ID: 2
-      HEARTBEAT_NAME: text_processor_2
-      TEXT_PROCESSOR_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
-      WORD_COUNTER_AMOUNT: 5
-      AVERAGE_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/text_processor_2:/data
-
-  text_processor_3:
-    build:
-      context: ./src
-      dockerfile: nodes/text_processor/Dockerfile
-    container_name: text_processor_3
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      TEXT_PROCESSOR_ID: 3
-      HEARTBEAT_NAME: text_processor_3
-      TEXT_PROCESSOR_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
-      WORD_COUNTER_AMOUNT: 5
-      AVERAGE_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/text_processor_3:/data
-
-  text_processor_4:
-    build:
-      context: ./src
-      dockerfile: nodes/text_processor/Dockerfile
-    container_name: text_processor_4
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      TEXT_PROCESSOR_ID: 4
-      HEARTBEAT_NAME: text_processor_4
-      TEXT_PROCESSOR_AMOUNT: 5
-      CLASSIFIER_AMOUNT: 5
-      WORD_COUNTER_AMOUNT: 5
-      AVERAGE_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/text_processor_4:/data
 
   average_0:
     build:
@@ -479,9 +236,9 @@ services:
     environment:
       AVERAGE_ID: 0
       HEARTBEAT_NAME: average_0
-      AVERAGE_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
+      AVERAGE_AMOUNT: 2
+      TEXT_PROCESSOR_AMOUNT: 2
+      COMPARATOR_AMOUNT: 2
       DATA_DIR: /data
     volumes:
       - ./.state/average_0:/data
@@ -497,66 +254,12 @@ services:
     environment:
       AVERAGE_ID: 1
       HEARTBEAT_NAME: average_1
-      AVERAGE_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
+      AVERAGE_AMOUNT: 2
+      TEXT_PROCESSOR_AMOUNT: 2
+      COMPARATOR_AMOUNT: 2
       DATA_DIR: /data
     volumes:
       - ./.state/average_1:/data
-
-  average_2:
-    build:
-      context: ./src
-      dockerfile: nodes/average/Dockerfile
-    container_name: average_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      AVERAGE_ID: 2
-      HEARTBEAT_NAME: average_2
-      AVERAGE_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
-      DATA_DIR: /data
-    volumes:
-      - ./.state/average_2:/data
-
-  average_3:
-    build:
-      context: ./src
-      dockerfile: nodes/average/Dockerfile
-    container_name: average_3
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      AVERAGE_ID: 3
-      HEARTBEAT_NAME: average_3
-      AVERAGE_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
-      DATA_DIR: /data
-    volumes:
-      - ./.state/average_3:/data
-
-  average_4:
-    build:
-      context: ./src
-      dockerfile: nodes/average/Dockerfile
-    container_name: average_4
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      AVERAGE_ID: 4
-      HEARTBEAT_NAME: average_4
-      AVERAGE_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
-      COMPARATOR_AMOUNT: 5
-      DATA_DIR: /data
-    volumes:
-      - ./.state/average_4:/data
 
   comparator_0:
     build:
@@ -569,8 +272,8 @@ services:
     environment:
       COMPARATOR_ID: 0
       HEARTBEAT_NAME: comparator_0
-      COMPARATOR_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
+      COMPARATOR_AMOUNT: 2
+      TEXT_PROCESSOR_AMOUNT: 2
       DATA_DIR: /data
     volumes:
       - ./.state/comparator_0:/data
@@ -586,62 +289,11 @@ services:
     environment:
       COMPARATOR_ID: 1
       HEARTBEAT_NAME: comparator_1
-      COMPARATOR_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
+      COMPARATOR_AMOUNT: 2
+      TEXT_PROCESSOR_AMOUNT: 2
       DATA_DIR: /data
     volumes:
       - ./.state/comparator_1:/data
-
-  comparator_2:
-    build:
-      context: ./src
-      dockerfile: nodes/comparator/Dockerfile
-    container_name: comparator_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      COMPARATOR_ID: 2
-      HEARTBEAT_NAME: comparator_2
-      COMPARATOR_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
-      DATA_DIR: /data
-    volumes:
-      - ./.state/comparator_2:/data
-
-  comparator_3:
-    build:
-      context: ./src
-      dockerfile: nodes/comparator/Dockerfile
-    container_name: comparator_3
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      COMPARATOR_ID: 3
-      HEARTBEAT_NAME: comparator_3
-      COMPARATOR_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
-      DATA_DIR: /data
-    volumes:
-      - ./.state/comparator_3:/data
-
-  comparator_4:
-    build:
-      context: ./src
-      dockerfile: nodes/comparator/Dockerfile
-    container_name: comparator_4
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      COMPARATOR_ID: 4
-      HEARTBEAT_NAME: comparator_4
-      COMPARATOR_AMOUNT: 5
-      TEXT_PROCESSOR_AMOUNT: 5
-      DATA_DIR: /data
-    volumes:
-      - ./.state/comparator_4:/data
 
   word_counter_0:
     build:
@@ -654,9 +306,9 @@ services:
     environment:
       WORD_COUNTER_ID: 0
       HEARTBEAT_NAME: word_counter_0
-      TEXT_PROCESSOR_AMOUNT: 5
-      JOIN_Q3_AMOUNT: 5
-      TOP20_AMOUNT: 5
+      TEXT_PROCESSOR_AMOUNT: 2
+      JOIN_Q3_AMOUNT: 2
+      TOP20_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
@@ -673,70 +325,13 @@ services:
     environment:
       WORD_COUNTER_ID: 1
       HEARTBEAT_NAME: word_counter_1
-      TEXT_PROCESSOR_AMOUNT: 5
-      JOIN_Q3_AMOUNT: 5
-      TOP20_AMOUNT: 5
+      TEXT_PROCESSOR_AMOUNT: 2
+      JOIN_Q3_AMOUNT: 2
+      TOP20_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
       - ./.state/word_counter_1:/data
-
-  word_counter_2:
-    build:
-      context: ./src
-      dockerfile: nodes/word_counter/Dockerfile
-    container_name: word_counter_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      WORD_COUNTER_ID: 2
-      HEARTBEAT_NAME: word_counter_2
-      TEXT_PROCESSOR_AMOUNT: 5
-      JOIN_Q3_AMOUNT: 5
-      TOP20_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/word_counter_2:/data
-
-  word_counter_3:
-    build:
-      context: ./src
-      dockerfile: nodes/word_counter/Dockerfile
-    container_name: word_counter_3
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      WORD_COUNTER_ID: 3
-      HEARTBEAT_NAME: word_counter_3
-      TEXT_PROCESSOR_AMOUNT: 5
-      JOIN_Q3_AMOUNT: 5
-      TOP20_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/word_counter_3:/data
-
-  word_counter_4:
-    build:
-      context: ./src
-      dockerfile: nodes/word_counter/Dockerfile
-    container_name: word_counter_4
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      WORD_COUNTER_ID: 4
-      HEARTBEAT_NAME: word_counter_4
-      TEXT_PROCESSOR_AMOUNT: 5
-      JOIN_Q3_AMOUNT: 5
-      TOP20_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/word_counter_4:/data
 
   join_q3_0:
     build:
@@ -749,7 +344,7 @@ services:
     environment:
       JOIN_Q3_ID: 0
       HEARTBEAT_NAME: join_q3_0
-      WORD_COUNTER_AMOUNT: 5
+      WORD_COUNTER_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
@@ -766,62 +361,11 @@ services:
     environment:
       JOIN_Q3_ID: 1
       HEARTBEAT_NAME: join_q3_1
-      WORD_COUNTER_AMOUNT: 5
+      WORD_COUNTER_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
       - ./.state/join_q3_1:/data
-
-  join_q3_2:
-    build:
-      context: ./src
-      dockerfile: nodes/join_q3/Dockerfile
-    container_name: join_q3_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      JOIN_Q3_ID: 2
-      HEARTBEAT_NAME: join_q3_2
-      WORD_COUNTER_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/join_q3_2:/data
-
-  join_q3_3:
-    build:
-      context: ./src
-      dockerfile: nodes/join_q3/Dockerfile
-    container_name: join_q3_3
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      JOIN_Q3_ID: 3
-      HEARTBEAT_NAME: join_q3_3
-      WORD_COUNTER_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/join_q3_3:/data
-
-  join_q3_4:
-    build:
-      context: ./src
-      dockerfile: nodes/join_q3/Dockerfile
-    container_name: join_q3_4
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      JOIN_Q3_ID: 4
-      HEARTBEAT_NAME: join_q3_4
-      WORD_COUNTER_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/join_q3_4:/data
 
   top20_0:
     build:
@@ -834,7 +378,7 @@ services:
     environment:
       TOP20_ID: 0
       HEARTBEAT_NAME: top20_0
-      WORD_COUNTER_AMOUNT: 5
+      WORD_COUNTER_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
@@ -851,62 +395,11 @@ services:
     environment:
       TOP20_ID: 1
       HEARTBEAT_NAME: top20_1
-      WORD_COUNTER_AMOUNT: 5
+      WORD_COUNTER_AMOUNT: 2
       DATA_DIR: /data
       OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
     volumes:
       - ./.state/top20_1:/data
-
-  top20_2:
-    build:
-      context: ./src
-      dockerfile: nodes/top20/Dockerfile
-    container_name: top20_2
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      TOP20_ID: 2
-      HEARTBEAT_NAME: top20_2
-      WORD_COUNTER_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/top20_2:/data
-
-  top20_3:
-    build:
-      context: ./src
-      dockerfile: nodes/top20/Dockerfile
-    container_name: top20_3
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      TOP20_ID: 3
-      HEARTBEAT_NAME: top20_3
-      WORD_COUNTER_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/top20_3:/data
-
-  top20_4:
-    build:
-      context: ./src
-      dockerfile: nodes/top20/Dockerfile
-    container_name: top20_4
-    depends_on:
-      rabbitmq:
-        condition: service_healthy
-    environment:
-      TOP20_ID: 4
-      HEARTBEAT_NAME: top20_4
-      WORD_COUNTER_AMOUNT: 5
-      DATA_DIR: /data
-      OUTBOX_MAX_PENDING_BYTES: ${OUTBOX_MAX_PENDING_BYTES:-67108864}
-    volumes:
-      - ./.state/top20_4:/data
 
   monitor_0:
     build:
@@ -921,102 +414,46 @@ services:
         condition: service_started
       classifier_1:
         condition: service_started
-      classifier_2:
-        condition: service_started
-      classifier_3:
-        condition: service_started
-      classifier_4:
-        condition: service_started
       filter_biography_0:
         condition: service_started
       filter_biography_1:
-        condition: service_started
-      filter_biography_2:
-        condition: service_started
-      filter_biography_3:
-        condition: service_started
-      filter_biography_4:
         condition: service_started
       image_downloader_0:
         condition: service_started
       image_downloader_1:
         condition: service_started
-      image_downloader_2:
-        condition: service_started
-      image_downloader_3:
-        condition: service_started
-      image_downloader_4:
-        condition: service_started
       image_cache_0:
         condition: service_started
       image_cache_1:
-        condition: service_started
-      image_cache_2:
         condition: service_started
       text_processor_0:
         condition: service_started
       text_processor_1:
         condition: service_started
-      text_processor_2:
-        condition: service_started
-      text_processor_3:
-        condition: service_started
-      text_processor_4:
-        condition: service_started
       average_0:
         condition: service_started
       average_1:
-        condition: service_started
-      average_2:
-        condition: service_started
-      average_3:
-        condition: service_started
-      average_4:
         condition: service_started
       comparator_0:
         condition: service_started
       comparator_1:
         condition: service_started
-      comparator_2:
-        condition: service_started
-      comparator_3:
-        condition: service_started
-      comparator_4:
-        condition: service_started
       word_counter_0:
         condition: service_started
       word_counter_1:
-        condition: service_started
-      word_counter_2:
-        condition: service_started
-      word_counter_3:
-        condition: service_started
-      word_counter_4:
         condition: service_started
       join_q3_0:
         condition: service_started
       join_q3_1:
         condition: service_started
-      join_q3_2:
-        condition: service_started
-      join_q3_3:
-        condition: service_started
-      join_q3_4:
-        condition: service_started
       top20_0:
         condition: service_started
       top20_1:
         condition: service_started
-      top20_2:
-        condition: service_started
-      top20_3:
-        condition: service_started
-      top20_4:
-        condition: service_started
     environment:
       MONITOR_ID: 0
       MONITOR_AMOUNT: 3
-      WATCHED_NODES: classifier_0,classifier_1,classifier_2,classifier_3,classifier_4,filter_biography_0,filter_biography_1,filter_biography_2,filter_biography_3,filter_biography_4,image_downloader_0,image_downloader_1,image_downloader_2,image_downloader_3,image_downloader_4,image_cache_0,image_cache_1,image_cache_2,text_processor_0,text_processor_1,text_processor_2,text_processor_3,text_processor_4,average_0,average_1,average_2,average_3,average_4,comparator_0,comparator_1,comparator_2,comparator_3,comparator_4,word_counter_0,word_counter_1,word_counter_2,word_counter_3,word_counter_4,join_q3_0,join_q3_1,join_q3_2,join_q3_3,join_q3_4,top20_0,top20_1,top20_2,top20_3,top20_4
+      WATCHED_NODES: classifier_0,classifier_1,filter_biography_0,filter_biography_1,image_downloader_0,image_downloader_1,image_cache_0,image_cache_1,text_processor_0,text_processor_1,average_0,average_1,comparator_0,comparator_1,word_counter_0,word_counter_1,join_q3_0,join_q3_1,top20_0,top20_1
       PING_INTERVAL_SECONDS: ${MONITOR_PING_INTERVAL_SECONDS:-1}
       MISSED_PINGS: ${MONITOR_MISSED_PINGS:-10}
       RESTART_GRACE_SECONDS: ${MONITOR_RESTART_GRACE_SECONDS:-30}
@@ -1039,102 +476,46 @@ services:
         condition: service_started
       classifier_1:
         condition: service_started
-      classifier_2:
-        condition: service_started
-      classifier_3:
-        condition: service_started
-      classifier_4:
-        condition: service_started
       filter_biography_0:
         condition: service_started
       filter_biography_1:
-        condition: service_started
-      filter_biography_2:
-        condition: service_started
-      filter_biography_3:
-        condition: service_started
-      filter_biography_4:
         condition: service_started
       image_downloader_0:
         condition: service_started
       image_downloader_1:
         condition: service_started
-      image_downloader_2:
-        condition: service_started
-      image_downloader_3:
-        condition: service_started
-      image_downloader_4:
-        condition: service_started
       image_cache_0:
         condition: service_started
       image_cache_1:
-        condition: service_started
-      image_cache_2:
         condition: service_started
       text_processor_0:
         condition: service_started
       text_processor_1:
         condition: service_started
-      text_processor_2:
-        condition: service_started
-      text_processor_3:
-        condition: service_started
-      text_processor_4:
-        condition: service_started
       average_0:
         condition: service_started
       average_1:
-        condition: service_started
-      average_2:
-        condition: service_started
-      average_3:
-        condition: service_started
-      average_4:
         condition: service_started
       comparator_0:
         condition: service_started
       comparator_1:
         condition: service_started
-      comparator_2:
-        condition: service_started
-      comparator_3:
-        condition: service_started
-      comparator_4:
-        condition: service_started
       word_counter_0:
         condition: service_started
       word_counter_1:
-        condition: service_started
-      word_counter_2:
-        condition: service_started
-      word_counter_3:
-        condition: service_started
-      word_counter_4:
         condition: service_started
       join_q3_0:
         condition: service_started
       join_q3_1:
         condition: service_started
-      join_q3_2:
-        condition: service_started
-      join_q3_3:
-        condition: service_started
-      join_q3_4:
-        condition: service_started
       top20_0:
         condition: service_started
       top20_1:
         condition: service_started
-      top20_2:
-        condition: service_started
-      top20_3:
-        condition: service_started
-      top20_4:
-        condition: service_started
     environment:
       MONITOR_ID: 1
       MONITOR_AMOUNT: 3
-      WATCHED_NODES: classifier_0,classifier_1,classifier_2,classifier_3,classifier_4,filter_biography_0,filter_biography_1,filter_biography_2,filter_biography_3,filter_biography_4,image_downloader_0,image_downloader_1,image_downloader_2,image_downloader_3,image_downloader_4,image_cache_0,image_cache_1,image_cache_2,text_processor_0,text_processor_1,text_processor_2,text_processor_3,text_processor_4,average_0,average_1,average_2,average_3,average_4,comparator_0,comparator_1,comparator_2,comparator_3,comparator_4,word_counter_0,word_counter_1,word_counter_2,word_counter_3,word_counter_4,join_q3_0,join_q3_1,join_q3_2,join_q3_3,join_q3_4,top20_0,top20_1,top20_2,top20_3,top20_4
+      WATCHED_NODES: classifier_0,classifier_1,filter_biography_0,filter_biography_1,image_downloader_0,image_downloader_1,image_cache_0,image_cache_1,text_processor_0,text_processor_1,average_0,average_1,comparator_0,comparator_1,word_counter_0,word_counter_1,join_q3_0,join_q3_1,top20_0,top20_1
       PING_INTERVAL_SECONDS: ${MONITOR_PING_INTERVAL_SECONDS:-1}
       MISSED_PINGS: ${MONITOR_MISSED_PINGS:-10}
       RESTART_GRACE_SECONDS: ${MONITOR_RESTART_GRACE_SECONDS:-30}
@@ -1157,102 +538,46 @@ services:
         condition: service_started
       classifier_1:
         condition: service_started
-      classifier_2:
-        condition: service_started
-      classifier_3:
-        condition: service_started
-      classifier_4:
-        condition: service_started
       filter_biography_0:
         condition: service_started
       filter_biography_1:
-        condition: service_started
-      filter_biography_2:
-        condition: service_started
-      filter_biography_3:
-        condition: service_started
-      filter_biography_4:
         condition: service_started
       image_downloader_0:
         condition: service_started
       image_downloader_1:
         condition: service_started
-      image_downloader_2:
-        condition: service_started
-      image_downloader_3:
-        condition: service_started
-      image_downloader_4:
-        condition: service_started
       image_cache_0:
         condition: service_started
       image_cache_1:
-        condition: service_started
-      image_cache_2:
         condition: service_started
       text_processor_0:
         condition: service_started
       text_processor_1:
         condition: service_started
-      text_processor_2:
-        condition: service_started
-      text_processor_3:
-        condition: service_started
-      text_processor_4:
-        condition: service_started
       average_0:
         condition: service_started
       average_1:
-        condition: service_started
-      average_2:
-        condition: service_started
-      average_3:
-        condition: service_started
-      average_4:
         condition: service_started
       comparator_0:
         condition: service_started
       comparator_1:
         condition: service_started
-      comparator_2:
-        condition: service_started
-      comparator_3:
-        condition: service_started
-      comparator_4:
-        condition: service_started
       word_counter_0:
         condition: service_started
       word_counter_1:
-        condition: service_started
-      word_counter_2:
-        condition: service_started
-      word_counter_3:
-        condition: service_started
-      word_counter_4:
         condition: service_started
       join_q3_0:
         condition: service_started
       join_q3_1:
         condition: service_started
-      join_q3_2:
-        condition: service_started
-      join_q3_3:
-        condition: service_started
-      join_q3_4:
-        condition: service_started
       top20_0:
         condition: service_started
       top20_1:
         condition: service_started
-      top20_2:
-        condition: service_started
-      top20_3:
-        condition: service_started
-      top20_4:
-        condition: service_started
     environment:
       MONITOR_ID: 2
       MONITOR_AMOUNT: 3
-      WATCHED_NODES: classifier_0,classifier_1,classifier_2,classifier_3,classifier_4,filter_biography_0,filter_biography_1,filter_biography_2,filter_biography_3,filter_biography_4,image_downloader_0,image_downloader_1,image_downloader_2,image_downloader_3,image_downloader_4,image_cache_0,image_cache_1,image_cache_2,text_processor_0,text_processor_1,text_processor_2,text_processor_3,text_processor_4,average_0,average_1,average_2,average_3,average_4,comparator_0,comparator_1,comparator_2,comparator_3,comparator_4,word_counter_0,word_counter_1,word_counter_2,word_counter_3,word_counter_4,join_q3_0,join_q3_1,join_q3_2,join_q3_3,join_q3_4,top20_0,top20_1,top20_2,top20_3,top20_4
+      WATCHED_NODES: classifier_0,classifier_1,filter_biography_0,filter_biography_1,image_downloader_0,image_downloader_1,image_cache_0,image_cache_1,text_processor_0,text_processor_1,average_0,average_1,comparator_0,comparator_1,word_counter_0,word_counter_1,join_q3_0,join_q3_1,top20_0,top20_1
       PING_INTERVAL_SECONDS: ${MONITOR_PING_INTERVAL_SECONDS:-1}
       MISSED_PINGS: ${MONITOR_MISSED_PINGS:-10}
       RESTART_GRACE_SECONDS: ${MONITOR_RESTART_GRACE_SECONDS:-30}
@@ -1269,7 +594,7 @@ services:
       dockerfile: chaos_monkey/Dockerfile
     container_name: chaos_monkey
     environment:
-      CHAOS_TARGETS: ${CHAOS_TARGETS:-classifier_0,classifier_1,classifier_2,classifier_3,classifier_4,filter_biography_0,filter_biography_1,filter_biography_2,filter_biography_3,filter_biography_4,image_downloader_0,image_downloader_1,image_downloader_2,image_downloader_3,image_downloader_4,image_cache_0,image_cache_1,image_cache_2,text_processor_0,text_processor_1,text_processor_2,text_processor_3,text_processor_4,average_0,average_1,average_2,average_3,average_4,comparator_0,comparator_1,comparator_2,comparator_3,comparator_4,word_counter_0,word_counter_1,word_counter_2,word_counter_3,word_counter_4,join_q3_0,join_q3_1,join_q3_2,join_q3_3,join_q3_4,top20_0,top20_1,top20_2,top20_3,top20_4,monitor_0,monitor_1,monitor_2}
+      CHAOS_TARGETS: ${CHAOS_TARGETS:-classifier_0,classifier_1,filter_biography_0,filter_biography_1,image_downloader_0,image_downloader_1,image_cache_0,image_cache_1,text_processor_0,text_processor_1,average_0,average_1,comparator_0,comparator_1,word_counter_0,word_counter_1,join_q3_0,join_q3_1,top20_0,top20_1,monitor_0,monitor_1,monitor_2}
       CHAOS_INTERVAL_SECONDS: ${CHAOS_INTERVAL_SECONDS:-30}
       CHAOS_KILLS_PER_ROUND: ${CHAOS_KILLS_PER_ROUND:-1}
       CHAOS_SEED: ${CHAOS_SEED:-}
