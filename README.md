@@ -4,7 +4,7 @@ Sistema distribuido que analiza los artículos en inglés y francés del dataset
 
 ## Ejecución
 
-Cada nodo de caché verifica el volumen compartido `.state/q2_cache` al arrancar: reutiliza un directorio inicializado y prepara uno vacío automáticamente bajo el lock compartido. Esto cubre `make up`, `make run`, `make run-subsets`, Docker Compose y reinicios, sin ejecutar `make init-cache` por separado. El montaje sigue siendo obligatorio; un marcador inválido o un directorio con datos sin marcador produce un error. Desplegar esta versión entre ejecuciones, con journals nuevos para el protocolo Q2 v2 y conservando el estado anterior.
+Cada nodo de caché verifica el volumen compartido `.state/q2_cache` al arrancar: reutiliza un directorio inicializado y prepara uno vacío automáticamente bajo un lock corto de inicialización, separado del lock del líder. Esto cubre `make up`, `make run`, `make run-subsets`, Docker Compose y reinicios, sin ejecutar `make init-cache` por separado. El montaje sigue siendo obligatorio; un marcador inválido o un directorio con datos sin marcador produce un error. Desplegar esta versión entre ejecuciones, con journals nuevos para el protocolo Q2 v2 y conservando el estado anterior.
 
 `make up`: inicia los contenedores en segundo plano y termina. Para seguir los logs, usar `make logs`.
 
@@ -207,7 +207,7 @@ src/
       Dockerfile
       requirements.txt
     image_cache/
-      main.py             inicialización, Bully, heartbeat y watchdog
+      main.py             inicialización, Bully y heartbeat
       cache_state.py      lock del volumen, blobs y journal compartido
       cache_service.py    consumidor GET/SET/END y transferencias TCP
       Dockerfile

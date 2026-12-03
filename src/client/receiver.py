@@ -62,7 +62,7 @@ class ResultReceiver(threading.Thread):
                     if not isinstance(rows, list):
                         raise external.ProtocolError("Resultado sin filas")
                     for row in rows:
-                        expected_length = 3 if query == 2 else 1 if query == 3 else 2
+                        expected_length = 1 if query == 3 else 2
                         if not isinstance(row, list) or len(row) != expected_length:
                             raise external.ProtocolError("Fila de resultado invalida")
                         files[query].write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")

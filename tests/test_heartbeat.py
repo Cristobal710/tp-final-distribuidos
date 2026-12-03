@@ -65,6 +65,17 @@ class HeartbeatServerTest(unittest.TestCase):
         self.client.sendto(b"basura", ("127.0.0.1", self.server.port))
         self.assertEqual(self.ask(ping_message("n:1")), b"PONG n:1 ok")
 
+    def test_recovery_notifies_registered_listeners_once(self):
+        ready = []
+        self.server.set_state(RECOVERING)
+        self.server.when_ready(lambda: ready.append("recovered"))
+        self.assertEqual(ready, [])
+        self.server.set_state(OK)
+        self.server.set_state(OK)
+        self.assertEqual(ready, ["recovered"])
+        self.server.when_ready(lambda: ready.append("already ready"))
+        self.assertEqual(ready, ["recovered", "already ready"])
+
     def test_stops(self):
         self.server.stop()
         self.assertFalse(self.server._thread.is_alive())

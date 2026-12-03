@@ -17,7 +17,6 @@ from common.protocol.external import ProtocolError
 class _Work:
     request: dict | None
     acknowledge: object
-    reject: object
     consumer: object
     pending: int = 0
     response: dict | None = None
@@ -27,7 +26,7 @@ class _Work:
 class ImageCacheService:
     def __init__(self, storage, open_queue, open_reply, address_for, elected, *,
                  downloader_amount, gateway_ids=(0,), max_transfers=2, max_pending=64,
-                 idle_seconds=30.0, on_ready=None, clock=time.monotonic):
+                 idle_seconds=30.0, on_ready=None):
         if (type(max_transfers) is not int or max_transfers < 1
                 or type(max_pending) is not int or max_pending < max_transfers
                 or type(downloader_amount) is not int or downloader_amount < 1
@@ -38,30 +37,39 @@ class ImageCacheService:
         self.elected, self.stopping = elected, threading.Event()
         self.downloader_amount, self.gateway_ids = downloader_amount, set(gateway_ids)
         self.max_transfers, self.max_pending, self.idle_seconds = max_transfers, max_pending, idle_seconds
-        self._on_ready, self._clock = on_ready, clock
-        self._progress_lock = threading.Lock()
-        self._last_progress = clock()
-        self._transfer_progress = {}
+        self._on_ready = on_ready
         self._sockets, self._socket_lock = set(), threading.Lock()
         self._admission_lock, self._admitted = threading.Lock(), 0
         self._consumer = None
         self._lease_stop = threading.Event()
+        self._lifecycle = threading.Condition()
+        self._generation = 0
+        self._events = None
         self.serving = False
 
+    def set_elected(self, value):
+        with self._lifecycle:
+            self._generation += 1
+            if value:
+                self.elected.set()
+            else:
+                self.elected.clear()
+                self._lease_stop.set()
+            self._wake()
+        if not value:
+            self._close_sockets()
+
+    def _wake(self):
+        self._lifecycle.notify_all()
+        if self._events is not None:
+            self._events.put(('wake', None))
+
     def stop(self):
-        self.stopping.set()
-        self._lease_stop.set()
+        with self._lifecycle:
+            self.stopping.set()
+            self._lease_stop.set()
+            self._wake()
         self._close_sockets()
-
-    def pulse(self):
-        with self._progress_lock:
-            self._last_progress = self._clock()
-
-    def healthy(self, max_idle):
-        now = self._clock()
-        with self._progress_lock:
-            return (now - self._last_progress <= max_idle
-                    and all(now - stamp <= max_idle for stamp in self._transfer_progress.values()))
 
     def _ready(self, value):
         self.serving = value
@@ -69,32 +77,44 @@ class ImageCacheService:
             self._on_ready(value)
 
     def run(self):
+        retry_at = 0
         try:
             while not self.stopping.is_set():
-                self.pulse()
-                if not self.elected.is_set():
-                    self.stopping.wait(0.1)
-                    continue
-                if not self.storage.acquire():
-                    self.stopping.wait(0.2)
+                with self._lifecycle:
+                    while not self.stopping.is_set():
+                        delay = max(0, retry_at - time.monotonic()) if self.elected.is_set() else None
+                        if delay == 0:
+                            break
+                        self._lifecycle.wait(delay)
+                    if self.stopping.is_set():
+                        break
+                    generation = self._generation
+                if not self.storage.acquire(condition=self._lifecycle, cancelled=lambda:
+                        self.stopping.is_set() or not self.elected.is_set() or generation != self._generation):
                     continue
                 try:
-                    self._serve_owned()
+                    self._serve_owned(generation)
                 finally:
                     self._ready(False)
                     self.storage.release()
-                self.stopping.wait(0.5)
+                # Retry only failed serving sessions. Demotion has no cooldown.
+                retry_at = (time.monotonic() + 0.5 if self.elected.is_set()
+                            and generation == self._generation else 0)
         finally:
             self._ready(False)
 
-    def _serve_owned(self):
-        self._lease_stop = threading.Event()
-        self._events = queue.Queue()
+    def _serve_owned(self, generation):
+        with self._lifecycle:
+            if (self.stopping.is_set() or not self.elected.is_set()
+                    or generation != self._generation):
+                return
+            self._lease_stop = threading.Event()
+            self._events = queue.Queue()
         self._active = {}
         self._publishers = {}
         with self._admission_lock:
             self._admitted = 0
-        self.state = self.storage.recover(progress=self.pulse)
+        self.state = self.storage.recover()
         if self.stopping.is_set() or not self.elected.is_set():
             return
         self._transfers = ThreadPoolExecutor(max_workers=self.max_transfers, thread_name_prefix='cache-file')
@@ -104,11 +124,9 @@ class ImageCacheService:
         try:
             while (not self.stopping.is_set() and self.elected.is_set()
                    and not self._lease_stop.is_set()):
-                self.pulse()
-                try:
-                    event, value = self._events.get(timeout=0.2)
-                except queue.Empty:
-                    continue
+                event, value = self._events.get()
+                if self.stopping.is_set() or not self.elected.is_set() or self._lease_stop.is_set():
+                    break
                 if event == 'ready':
                     self._ready(True)
                 elif event == 'disconnected':
@@ -135,10 +153,9 @@ class ImageCacheService:
             finally:
                 self._replies.shutdown(wait=True, cancel_futures=True)
             self._consumer = None
-            with self._progress_lock:
-                self._transfer_progress.clear()
             self._active.clear()
-            self.pulse()
+            with self._lifecycle:
+                self._events = None
 
     def _can_accept(self, consumer):
         if self._lease_stop.is_set() or self.stopping.is_set() or not self.elected.is_set():
@@ -188,9 +205,15 @@ class ImageCacheService:
             del self._active[work.active_key]
         with self._admission_lock:
             self._admitted -= 1
+        if not self._lease_stop.is_set():
+            try:
+                work.consumer.resume_consuming()
+            except Exception as error:
+                logging.warning("No se pudo reanudar el consumidor de cache: %s", error)
+                self._lease_stop.set()
 
     def _dispatch(self, body, ack, nack, consumer):
-        work = _Work(None, ack, nack, consumer)
+        work = _Work(None, ack, consumer)
         try:
             if q2_stream.is_frame(body):
                 kind, descriptor, _, _ = q2_stream.decode_frame(body)
@@ -291,18 +314,11 @@ class ImageCacheService:
     def _send_reply(self, work):
         if self._lease_stop.is_set():
             return
-        key = ('reply', id(work))
-        with self._progress_lock:
-            self._transfer_progress[key] = self._clock()
-        try:
-            requester = work.request['requester_id']
-            publisher = self._publishers.get(requester)
-            if publisher is None:
-                publisher = self._publishers[requester] = self._open_reply(requester)
-            publisher.send(cache_protocol.encode(work.response))
-        finally:
-            with self._progress_lock:
-                self._transfer_progress.pop(key, None)
+        requester = work.request['requester_id']
+        publisher = self._publishers.get(requester)
+        if publisher is None:
+            publisher = self._publishers[requester] = self._open_reply(requester)
+        publisher.send(cache_protocol.encode(work.response))
 
     def _close_publishers(self):
         for publisher in self._publishers.values():
@@ -334,13 +350,8 @@ class ImageCacheService:
         if self._lease_stop.is_set() or self.stopping.is_set() or not self.elected.is_set():
             raise ConnectionAbortedError("Cache no longer serves this transfer")
 
-    def _progress(self, work, amount=0):
-        self._check_cancelled()
-        with self._progress_lock:
-            self._transfer_progress[id(work)] = self._clock()
-
     def _connect(self, work):
-        self._progress(work)
+        self._check_cancelled()
         connection = socket.create_connection(self._address_for(work.request['requester_id']), self.idle_seconds)
         connection.settimeout(self.idle_seconds)
         with self._socket_lock:
@@ -377,12 +388,10 @@ class ImageCacheService:
             connection = self._connect(work)
             image_stream.send_header(connection, self._header(work.request, 'GET', reference))
             image_stream.send_file(connection, self.state.images.path(reference), reference['size'],
-                                   cancelled=self._lease_stop, progress=lambda n: self._progress(work, n))
+                                   cancelled=self._lease_stop, progress=lambda _: self._check_cancelled())
         finally:
             if connection is not None:
                 self._disconnect(connection)
-            with self._progress_lock:
-                self._transfer_progress.pop(id(work), None)
 
     def _pull(self, work):
         connection, temporary = None, None
@@ -395,15 +404,13 @@ class ImageCacheService:
                 raise ProtocolError("Upload source does not match the registered request")
             temporary = self.state.images.new_temp()
             image_stream.receive_file(connection, temporary, header['size'], header['sha256'],
-                                      cancelled=self._lease_stop, progress=lambda n: self._progress(work, n))
+                                      cancelled=self._lease_stop, progress=lambda _: self._check_cancelled())
             self._check_cancelled()
             return self.state.images.commit(temporary, expected_size=header['size'],
                                             expected_digest=header['sha256'],
-                                            progress=lambda n: self._progress(work, n))
+                                            progress=lambda _: self._check_cancelled())
         finally:
             if connection is not None:
                 self._disconnect(connection)
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-            with self._progress_lock:
-                self._transfer_progress.pop(id(work), None)

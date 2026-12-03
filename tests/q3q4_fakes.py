@@ -73,6 +73,9 @@ class FakeInputQueue:
     def _ack(self):
         self.acks += 1
 
+    def resume_consuming(self):
+        pass
+
 
 # Directorios y colas de salida falsas de un nodo con estado, como los que le da su main: un journal, un almacen de
 # payloads y una carpeta para archivos temporales. reset() empieza de cero con directorios nuevos.
@@ -179,6 +182,9 @@ class FakeTextQueue:
     def _ack(self):
         self.acks += 1
 
+    def resume_consuming(self):
+        pass
+
 
 # Salida de control falsa: entrega cada mensaje a todas las entradas de control.
 class FakeControlOutput:
@@ -194,3 +200,20 @@ class FakeControlOutput:
 
     def close(self):
         pass
+
+
+def publish_prepared(output, prepared):
+    """Exercise prepared output through the same publisher lookup as the worker."""
+    sent = {}
+    for item in prepared:
+        output.publisher(item["destination"]).send(item["body"].encode("utf-8"))
+        sent[item["destination"]] = sent.get(item["destination"], 0) + 1
+    return sent
+
+
+def publish_batch(output, client_id, gateway_id, texts, msg_id="b0:t"):
+    return publish_prepared(output, output.prepare_batch(client_id, gateway_id, texts, msg_id))
+
+
+def publish_eofs(output, client_id, sent, encode):
+    return publish_prepared(output, output.prepare_eofs(client_id, sent, encode))

@@ -216,6 +216,9 @@ class TextProcessorRecoveryTest(unittest.TestCase):
                 pass
             def close(self):
                 pass
+
+            def resume_consuming(self):
+                pass
         worker = self.make(processor=1, recovered=lambda: calls.append("recovered"))
         worker._open_control_input = lambda: calls.append("control") or BrokenControl()
         worker._open_text_queue = lambda: calls.append("data") or ConsumerQueue()
@@ -226,7 +229,7 @@ class TextProcessorRecoveryTest(unittest.TestCase):
 
     def test_preparation_is_pure_and_deterministic(self):
         from text_processor import ProcessedText
-        value = [ProcessedText("url", False, "en", ["sun", "moon"], "b7:t")]
+        value = [ProcessedText("url", False, "en", ["sun", "moon"])]
         for output in self.worker._outputs:
             first = output.prepare_batch("c1", 0, value, "b7:t")
             self.assertEqual(first, output.prepare_batch("c1", 0, value, "b7:t"))

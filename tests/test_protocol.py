@@ -201,13 +201,18 @@ class InternalTest(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(external.ProtocolError):
                 internal.decode(external.serialize({"type": internal.MsgType.IMAGES, "client_id": "c1", **fields}))
 
-    def test_q2_results_preserve_every_byte(self):
+    def test_q2_stream_preserves_every_byte(self):
+        import hashlib
+        from common.protocol import q2_stream
         image = bytes(range(256))
-        row = internal.Q2Result("Ada", "https://wiki/Ada", list(image))
-        msg_type, value = internal.decode(internal.encode_q2_outcome("c1", 2, "b0:b:i0", "success", [row]))
-        self.assertEqual(msg_type, internal.MsgType.RESULTS)
-        self.assertEqual((value["client_id"], value["gateway_id"], value["query"]), ("c1", 2, 2))
-        self.assertEqual(bytes(value["rows"][0][2]), image)
+        descriptor = q2_stream.make_descriptor("c1", 2, "b0:b:i0", 0, "Ada", "https://wiki/Ada",
+                                               size=len(image), sha256=hashlib.sha256(image).hexdigest(),
+                                               chunk_bytes=len(image))
+        for kind in ("BEGIN", "END"):
+            self.assertEqual(q2_stream.decode_frame(q2_stream.encode_frame(kind, descriptor)),
+                             (kind, descriptor, b"", None))
+        frame = q2_stream.encode_frame("CHUNK", descriptor, image, 0)
+        self.assertEqual(q2_stream.decode_frame(frame), ("CHUNK", descriptor, image, 0))
 
     def test_q5_partial_and_final_average_round_trip(self):
         for encode, row_type, kind, key in (

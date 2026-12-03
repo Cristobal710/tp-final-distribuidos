@@ -2,6 +2,7 @@ import unittest
 
 from common import partition
 from common.protocol import internal
+from tests.q3q4_fakes import publish_batch, publish_eofs
 from common.protocol.internal import MsgType
 from tests.q3q4_fakes import FakeOutputQueue
 from words import extract_words
@@ -44,7 +45,7 @@ class WordsOutputTest(unittest.TestCase):
 
     def test_each_word_goes_to_the_shard_of_its_hash_with_article_count_and_languages(self):
         output = self.make()
-        output.send_batch("c1", 0, [
+        publish_batch(output, "c1", 0, [
             self.processed("en", ["sun", "sun", "moon"]),
             self.processed("fr", ["sun", "lune"]),
             self.processed("en", ["moon"]),
@@ -62,12 +63,12 @@ class WordsOutputTest(unittest.TestCase):
 
     def test_other_languages_count_as_articles_but_have_no_language_flag(self):
         output = self.make(shards=1)
-        output.send_batch("c1", 0, [self.processed("es", ["hola"]), self.processed(None, ["hola"])])
+        publish_batch(output, "c1", 0, [self.processed("es", ["hola"]), self.processed(None, ["hola"])])
         self.assertEqual(self.words_by_shard()[0], {"hola": internal.Word("hola", 2, False, False)})
 
     def test_returns_how_many_messages_it_sent_to_each_queue(self):
         output = self.make(shards=2, max_rows=2)
-        sent = output.send_batch("c1", 0, [self.processed("en", [f"palabra{i}" for i in range(30)])])
+        sent = publish_batch(output, "c1", 0, [self.processed("en", [f"palabra{i}" for i in range(30)])])
         for shard, queue in enumerate(self.queues):
             self.assertEqual(sent.get(f"palabras.{shard}", 0), len(queue.data()))
             self.assertTrue(all(len(value["words"]) <= 2 for value in queue.data()))
@@ -75,12 +76,12 @@ class WordsOutputTest(unittest.TestCase):
 
     def test_sends_no_message_without_words(self):
         output = self.make()
-        self.assertEqual(output.send_batch("c1", 0, [self.processed("en", [])]), {})
+        self.assertEqual(publish_batch(output, "c1", 0, [self.processed("en", [])]), {})
         self.assertEqual([queue.sent for queue in self.queues], [[], []])
 
     def test_eofs_go_to_every_shard_with_what_each_one_received(self):
         output = self.make(shards=3)
-        output.send_eofs("c1", {"palabras.1": 4}, lambda count, query=None, name=None: internal.encode_eof("c1", 0, "tp", 5, 6, count, query))
+        publish_eofs(output, "c1", {"palabras.1": 4}, lambda count, query=None, name=None: internal.encode_eof("c1", 0, "tp", 5, 6, count, query))
         self.assertEqual(
             [[value["sent"] for _, value in queue.eofs()] for queue in self.queues], [[0], [4], [0]]
         )
@@ -88,7 +89,7 @@ class WordsOutputTest(unittest.TestCase):
     def test_eofs_are_asked_to_name_the_queue_they_go_to_so_that_their_ids_can_tell_them_apart(self):
         output = self.make(shards=2)
         names = []
-        output.send_eofs("c1", {}, lambda count, query=None, name=None: names.append(name) or internal.encode_eof(
+        publish_eofs(output, "c1", {}, lambda count, query=None, name=None: names.append(name) or internal.encode_eof(
             "c1", 0, "tp", 0, 0, count, query, msg_id=f"tp:eof:{name}"))
         self.assertEqual(names, ["palabras.0", "palabras.1"])
         self.assertEqual([[value["msg_id"] for _, value in queue.eofs()] for queue in self.queues],
@@ -96,7 +97,7 @@ class WordsOutputTest(unittest.TestCase):
 
     def test_every_message_has_an_id_made_of_the_batch_the_shard_and_the_message_number(self):
         output = self.make(shards=2, max_rows=2)
-        output.send_batch("c1", 0, [self.processed("en", [f"palabra{i}" for i in range(12)])._replace(batch_id="b7:t")])
+        publish_batch(output, "c1", 0, [self.processed("en", [f"palabra{i}" for i in range(12)])], "b7:t")
         for shard, queue in enumerate(self.queues):
             ids = [value["msg_id"] for value in queue.data()]
             self.assertEqual(ids, [f"b7:t:w{shard}.{part}" for part in range(len(ids))])
@@ -107,18 +108,18 @@ class WordsOutputTest(unittest.TestCase):
         made = []
         for order in (words, list(reversed(words))):
             output = self.make(shards=2, max_rows=1)
-            output.send_batch("c1", 0, [self.processed("en", order)._replace(batch_id="b3:t")])
+            publish_batch(output, "c1", 0, [self.processed("en", order)], "b3:t")
             made.append([[(value["msg_id"], [row.word for row in value["words"]]) for value in queue.data()]
                          for queue in self.queues])
         self.assertEqual(made[0], made[1])
         self.assertEqual(sorted(word for shard in made[0] for _, group in shard for word in group), sorted(words))
 
-    def test_without_a_batch_id_it_makes_up_ids_that_do_not_repeat(self):
+    def test_preparing_a_batch_requires_an_explicit_id(self):
         output = self.make(shards=1)
-        output.send_batch("c1", 0, [self.processed("en", ["sol"])])
-        output.send_batch("c1", 0, [self.processed("en", ["luna"])])
-        ids = [value["msg_id"] for value in self.queues[0].data()]
-        self.assertEqual(len(set(ids)), 2)
+        for msg_id in (None, ""):
+            with self.subTest(msg_id=msg_id), self.assertRaises(ValueError):
+                output.prepare_batch("c1", 0, [self.processed("en", ["sol"])], msg_id)
+        self.assertEqual(self.queues[0].sent, [])
 
 
 if __name__ == "__main__":

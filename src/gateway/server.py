@@ -1,12 +1,10 @@
 import logging
-import select
 import socket
 import threading
 import uuid
 
 from common.protocol import articles, external, internal
 
-RESULTS_POLL_SECONDS = 1
 CLIENT_CONTROL_RETRY_SECONDS = 1
 
 
@@ -61,6 +59,8 @@ class Server:
     def stop(self):
         self._stopping = True
         self._stopped.set()
+        if self._results is not None:
+            self._results.wake_waiters()
         if self._server_socket is None:
             return
         try:
@@ -125,22 +125,26 @@ class Server:
 
     def _wait_results(self, client_id, client_socket, session):
         while not self._stopping:
-            if session.done.wait(RESULTS_POLL_SECONDS):
+            if session.done.is_set():
                 return not session.failed
-            if self._client_left(client_socket):
-                if session.done.wait(RESULTS_POLL_SECONDS):
+            if not session.wakeup.wait(client_socket):
+                continue
+            # ALL_DONE can reach the client just before its sender marks done.
+            # Serialize with that sender before interpreting the client's EOF.
+            with session.lock:
+                if session.done.is_set():
                     return not session.failed
+                if self._stopping:
+                    break
+                try:
+                    extra = client_socket.recv(1, socket.MSG_PEEK)
+                except OSError:
+                    extra = b""
+                if extra:
+                    raise external.ProtocolError("Datos adicionales despues de END_OF_DATA")
                 logging.error(f"Cliente {client_id}: se desconectó esperando resultados")
                 return False
-        return True
-
-    @staticmethod
-    def _client_left(client_socket):
-        try:
-            readable, _, _ = select.select([client_socket], [], [], 0)
-            return bool(readable) and client_socket.recv(1, socket.MSG_PEEK) == b""
-        except (OSError, ValueError):
-            return True
+        return False
 
     def _notify(self, client_id, message, what):
         if self._client_control is None:

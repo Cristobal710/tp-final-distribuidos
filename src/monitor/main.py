@@ -5,7 +5,7 @@ import sys
 
 from monitor import Monitor
 from restarter import BackgroundRestarter, DockerRestarter
-from transport import UdpTransport
+from common.election import UdpTransport
 from status_server import StatusServer
 
 MONITOR_ID = int(os.environ["MONITOR_ID"])

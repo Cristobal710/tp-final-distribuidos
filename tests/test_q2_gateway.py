@@ -28,8 +28,7 @@ class Q2GatewayTest(unittest.TestCase):
         self.addCleanup(self.gateway_socket.close)
         self.addCleanup(self.client.close)
         self.client.settimeout(1)
-        self.notifier = Mock()
-        self.gateway = Results(lambda: None, {q: 1 for q in range(1, 6)}, self.notifier, downloader_amount=2)
+        self.gateway = Results(lambda: None, {q: 1 for q in range(1, 6)})
         self.addCleanup(self.gateway.close)
         self.session = self.gateway.register("c", self.gateway_socket)
 
@@ -54,7 +53,8 @@ class Q2GatewayTest(unittest.TestCase):
         for body in bodies:
             self.deliver(body)
         self.assertEqual(self.read_image(), (descriptor, b"original"))
-        self.deliver(internal.encode_q2_outcome("c", 0, "b0:b:i0", "skip", reason="404"))
+        skip = q2_stream.make_descriptor("c", 0, "b0:b:i0", 0, "name", "url", outcome="skip", reason="404")
+        self.deliver(q2_stream.encode_frame("SKIP", skip))
         self.complete_q2()
         self.assertEqual(external.receive_message(self.client), (external.MsgType.QUERY_DONE, {"query": 2}))
         for body in bodies:
@@ -71,7 +71,6 @@ class Q2GatewayTest(unittest.TestCase):
         self.client.settimeout(.03)
         with self.assertRaises(socket.timeout):
             self.client.recv(1)
-        self.assertEqual(self.notifier.mock_calls, [])
 
     def test_skip_sends_no_empty_image(self):
         skip = q2_stream.make_descriptor("c", 0, "b0:b:i0", 0, None, None,
@@ -80,6 +79,17 @@ class Q2GatewayTest(unittest.TestCase):
         self.complete_q2()
         self.assertEqual(external.receive_message(self.client), (external.MsgType.QUERY_DONE, {"query": 2}))
         self.assertEqual(self.session.trackers[2].outcome_for("b0:b:i0"), "skip")
+
+    def test_legacy_json_image_success_cannot_win_a_job(self):
+        body = external.serialize(dict(type=internal.MsgType.RESULTS, client_id="c", gateway_id=0,
+                                       query=2, msg_id="b0:b:i0:q2", outcome="success",
+                                       rows=[["name", "url", [0, 255]]]))
+        self.deliver(body)
+        self.assertEqual(self.session.trackers[2].outcomes, {})
+        self.assertFalse(self.session.failed)
+        self.client.settimeout(.03)
+        with self.assertRaises(socket.timeout):
+            self.client.recv(1)
 
     def test_out_of_order_and_repeated_chunks_require_full_coverage(self):
         descriptor, bodies = frames(b"abcdefgh")
@@ -151,9 +161,8 @@ class Q2GatewayTest(unittest.TestCase):
         self.assertEqual(self.session.trackers[2].outcomes, {})
         self.assertEqual(self.client.recv(1), b"")
 
-    def test_status_request_cannot_publish_gateway_feedback(self):
-        self.deliver(internal.encode_q2_status_request("c", 0, "b0:b:i0", 1, "request"))
-        self.assertEqual(self.notifier.mock_calls, [])
+    def test_retired_status_request_is_rejected(self):
+        self.deliver(external.serialize(dict(type=16, client_id="c", gateway_id=0, query=2)))
         self.assertEqual(self.session.trackers[2].outcomes, {})
 
     def test_staging_error_requeues_without_ack(self):

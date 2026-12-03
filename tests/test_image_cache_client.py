@@ -289,6 +289,64 @@ class CacheClientTest(unittest.TestCase):
                                  publication_state="UNCONFIRMED"))
         self.assertEqual(self.client.get_job("c1", "b0:b:i0")["status"], "JOB")
 
+    def test_close_requested_immediately_before_rpc_wait(self):
+        entered, closing = threading.Event(), threading.Event()
+        errors = []
+        self.publisher.send.side_effect = lambda _: None
+        wait = self.client._condition.wait
+
+        def before_wait(timeout=None):
+            entered.set()
+            if not closing.wait(2):
+                raise AssertionError("close was not requested")
+            return wait(timeout)
+
+        def call():
+            try:
+                self.client.get_job("c1", "b0:b:i0")
+            except Exception as error:
+                errors.append(error)
+
+        def close():
+            closing.set()
+            self.client.close()
+
+        with patch.object(self.client._condition, "wait", side_effect=before_wait):
+            caller = threading.Thread(target=call)
+            caller.start()
+            self.assertTrue(entered.wait(2))
+            closer = threading.Thread(target=close)
+            closer.start()
+            caller.join(2)
+            closer.join(2)
+        self.assertFalse(caller.is_alive())
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], DownloadCancelled)
+
+    def test_close_interrupts_an_unclaimed_tcp_header(self):
+        with self.connection() as peer:
+            accepted = threading.Event()
+            # The accept thread registers connections before starting handlers;
+            # the header read signals that this socket is now blocked in I/O.
+            from common.protocol import image_stream as stream
+            original = stream.receive_header
+
+            def receive(connection):
+                accepted.set()
+                return original(connection)
+
+            # Open a second connection inside the patch; the first also checks
+            # that close interrupts sockets that have not claimed an RPC slot.
+            with patch.object(stream, "receive_header", side_effect=receive):
+                with self.connection():
+                    self.assertTrue(accepted.wait(2))
+                    closer = threading.Thread(target=self.client.close)
+                    closer.start()
+                    closer.join(2)
+                    self.assertFalse(closer.is_alive())
+        self.assertFalse(self.client._thread.is_alive())
+
     def test_stop_interrupts_wait_for_reply(self):
         entered, errors = threading.Event(), []
         self.publisher.send.side_effect = lambda _: entered.set()

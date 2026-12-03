@@ -1,5 +1,3 @@
-import uuid
-
 from common import partition
 from common.batching import BatchBuilder
 from common.protocol import articles, external, internal
@@ -26,14 +24,6 @@ class WordsOutput:
         if not msg_id:
             raise ValueError("La salida de texto requiere msg_id")
         return self._prepare_batch(client_id, gateway_id, texts, msg_id)
-
-    def send_batch(self, client_id, gateway_id, texts, msg_id=None):
-        batch_id = msg_id or next((text.batch_id for text in texts if text.batch_id), None) or f"t{uuid.uuid4().hex[:12]}"
-        sent = {}
-        for output in self._prepare_batch(client_id, gateway_id, texts, batch_id):
-            self.publisher(output["destination"]).send(output["body"].encode("utf-8"))
-            sent[output["destination"]] = sent.get(output["destination"], 0) + 1
-        return sent
 
     def _prepare_batch(self, client_id, gateway_id, texts, msg_id):
         counts = {}
@@ -75,12 +65,6 @@ class WordsOutput:
         return dict(destination=destination, msg_id=external.deserialize(message).get("msg_id"),
                     body=message.decode("utf-8"))
 
-    # Manda el aviso de fin a todos los shards, armado con lo que se le mando a cada uno y con el nombre de su cola.
-    def send_eofs(self, client_id, sent, encode):
-        for name, queue in zip(self._names, self._queues):
-            queue.send(encode(sent.get(name, 0), name=name))
-
-    # Cierra las colas de los shards.
     def close(self):
         for queue in self._queues:
             queue.close()

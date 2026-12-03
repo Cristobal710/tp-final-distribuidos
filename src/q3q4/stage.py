@@ -7,7 +7,6 @@ from common.client_control.cleanup import ClientCleanup
 from common.protocol import external, internal
 from common.publisher.output_queue import OutputQueue
 
-STOP_POLL_SECONDS = 1
 INLINE_BODY_LIMIT = 16 * 1024
 EOF_FIELDS = ("client_id", "gateway_id", "origin", "processed", "total", "sent", "msg_id", "processed_ids", "sent_ids")
 INPUT_COMMITTED = "INPUT_COMMITTED"
@@ -55,7 +54,7 @@ class Stage(ClientCleanup):
         self._recovered = recovered
         self._retry_seconds = retry_seconds
         self._lock = threading.RLock()
-        self._wake = threading.Event()
+        self._wake = threading.Condition(self._lock)
         self._stopping = threading.Event()
         self._deferred = None
         self._closing_client = None
@@ -76,7 +75,6 @@ class Stage(ClientCleanup):
                     self._apply(client_id, record)
             if self._payloads is not None:
                 self._payloads.reconcile([item.body_ref for item in self._outbox.items() if item.body_ref])
-            self._reset_scratch()
             for client_id in list(self._clients):
                 self._after_input(client_id)
         logging.info("%s recuperado", self._label)
@@ -103,8 +101,9 @@ class Stage(ClientCleanup):
 
     # Pide cortar el consumo y el trabajo, desde el handler de SIGTERM.
     def stop(self):
-        self._stopping.set()
-        self._wake.set()
+        with self._wake:
+            self._stopping.set()
+            self._wake.notify_all()
         if self._input_queue is not None:
             try:
                 self._input_queue.stop_consuming()
@@ -167,7 +166,7 @@ class Stage(ClientCleanup):
                 self._apply(client_id, record)
                 ack()
                 self._after_input(client_id)
-                self._wake.set()
+                self._wake.notify_all()
         except Exception as error:
             self._fail(error)
             raise
@@ -222,7 +221,7 @@ class Stage(ClientCleanup):
         elif not state.closing and self._upstream.is_complete(client_id):
             state.closing = True
             self._to_close.append(client_id)
-            self._wake.set()
+            self._wake.notify_all()
 
     # Termina al cliente cuando ya se cerro y todas sus salidas estan confirmadas: borra lo que guardo de el.
     def _finish_if_drained(self, client_id):
@@ -246,7 +245,6 @@ class Stage(ClientCleanup):
     # Hace una tarea pendiente: manda la salida mas vieja o cierra a un cliente completo. Devuelve False si no habia nada.
     def work_once(self):
         with self._lock:
-            self._wake.clear()
             item = self._outbox.peek()
             client_id = self._to_close.popleft() if item is None and self._to_close else None
         if item is not None:
@@ -256,17 +254,20 @@ class Stage(ClientCleanup):
             return True
         return False
 
-    # Hace todo lo pendiente hasta que no quede nada, en el hilo que lo llama. Sirve para pruebas y para terminar de
-    # mandar lo que quedo guardado sin esperar al hilo de trabajo.
     def drain(self):
+        """Synchronously flush pending work for tests without starting worker threads."""
         while self.work_once():
             pass
 
     def _work(self):
         try:
             while not self._stopping.is_set():
-                if not self.work_once():
-                    self._wake.wait(STOP_POLL_SECONDS)
+                with self._wake:
+                    self._wake.wait_for(lambda: self._stopping.is_set() or self._outbox.peek() is not None
+                                        or bool(self._to_close))
+                    if self._stopping.is_set():
+                        break
+                self.work_once()
         except Exception as error:
             self._fail(error)
         finally:
@@ -323,7 +324,7 @@ class Stage(ClientCleanup):
             self._log.append(client_id, record)
             self._apply(client_id, record)
             self._finish_if_drained(client_id)
-            self._wake.set()
+            self._wake.notify_all()
 
     def _aborted_while_closing(self, client_id):
         with self._lock:
@@ -371,8 +372,4 @@ class Stage(ClientCleanup):
 
     # Olvida lo que el nodo tenia en memoria de un cliente que termino.
     def _forget_client(self, client_id):
-        pass
-
-    # Borra archivos temporales que pudo dejar un cierre interrumpido.
-    def _reset_scratch(self):
         pass

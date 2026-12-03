@@ -74,16 +74,9 @@ def outcome(value):
         reason = value.get("reason")
         if rows != [] or not isinstance(reason, str) or not 0 < len(reason) <= 256:
             raise ProtocolError("Descarte Q2 invalido")
-    elif value.get("outcome") == "success":
-        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], list) or len(rows[0]) != 3:
-            raise ProtocolError("Resultado Q2 requiere una fila")
-        name, url, data = rows[0]
-        if any(x is not None and not isinstance(x, str) for x in (name, url)):
-            raise ProtocolError("Nombre o URL Q2 invalido")
-        if not isinstance(data, list) or not data or any(type(x) is not int or not 0 <= x <= 255 for x in data):
-            raise ProtocolError("Bytes Q2 invalidos")
     else:
-        raise ProtocolError("Resultado Q2 sin decision terminal")
+        raise ProtocolError("Q2 requiere frames binarios para imagenes; RESULTS solo admite skip")
+
 
 
 def source(value, eof):
@@ -110,20 +103,3 @@ def source(value, eof):
         valid = len(processed) == 1 and msg_id == f"{origin}:late:{processed[0]}:bio"
     if not valid:
         raise ProtocolError("Identidad de control Q2 invalida")
-
-
-def status(value, reply=False):
-    envelope(value)
-    job_parts(value.get("job_id"))
-    count(value.get("downloader_id"))
-    correlation = value.get("correlation_id")
-    if value.get("query") != 2 or not isinstance(correlation, str) or not 0 < len(correlation) <= 128:
-        raise ProtocolError("Consulta de estado Q2 invalida")
-    if reply:
-        if value.get("status") not in ("RESOLVED", "MISSING", "CLIENT_DONE", "UNKNOWN_CLIENT", "FAILED"):
-            raise ProtocolError("Estado Q2 desconocido")
-        if value["status"] == "RESOLVED":
-            if value.get("outcome") not in ("success", "skip"):
-                raise ProtocolError("Resolucion Q2 sin decision")
-        elif "outcome" in value:
-            raise ProtocolError("Estado Q2 sin resolucion incluye decision")

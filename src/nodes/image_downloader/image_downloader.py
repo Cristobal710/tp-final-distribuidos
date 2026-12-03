@@ -56,12 +56,13 @@ class ImageDownloader(ClientCleanup):
         self._download_image = download_image
         self._log, self._images, self._cache = recovery_log, image_store, cache
         self._max_pending_batches = max_pending_batches
-        self._results_prefix, self._chunk_bytes = results_prefix, chunk_bytes
+        self._chunk_bytes = chunk_bytes
         self._config = dict(format=2, results_prefix=results_prefix)
         self._clock, self._retry_seconds, self._recovered = clock, retry_seconds, recovered
         self._clients, self._finished = {}, set()
         self._lock = threading.RLock()
-        self._wake, self._stopping, self._control_ready = threading.Event(), threading.Event(), threading.Event()
+        self._wake = threading.Condition(self._lock)
+        self._stopping, self._control_ready = threading.Event(), threading.Event()
         self._error = None
         self._work_thread = threading.Thread(target=self._work_loop, name=self._origin + "-work")
         self._control_thread = threading.Thread(target=self._consume_control, name=self._origin + "-control")
@@ -129,8 +130,9 @@ class ImageDownloader(ClientCleanup):
                 logging.exception("No se pudo detener un consumidor")
 
     def stop(self):
-        self._stopping.set()
-        self._wake.set()
+        with self._wake:
+            self._stopping.set()
+            self._wake.notify_all()
         self._stop_consumer(self._input_queue)
         self._stop_consumer(self._control_input)
         self._cache.close()
@@ -199,7 +201,7 @@ class ImageDownloader(ClientCleanup):
                                                  input_sha256=signature, gateway_id=value["gateway_id"],
                                                  bio_id=value["bio_id"], jobs=jobs, config=self._config))
                 ack()
-                self._wake.set()
+                self._wake.notify_all()
         except Exception as error:
             self._fail(error)
             raise
@@ -449,17 +451,22 @@ class ImageDownloader(ClientCleanup):
             return
         self._commit(client_id, dict(type="RAW_IMAGE_READY", job_id=job_id, reference=reference, cached=False))
 
+    def _candidates(self):
+        pending = [(client_id, job_id, job) for client_id, state in self._clients.items()
+                   for job_id, job in state.jobs.items() if not job.settled]
+        retained = [item for item in pending if item[2].raw is not None or item[2].selected is not None]
+        return retained if retained else pending
+
+    def _resume_input(self):
+        if self._input_queue is not None:
+            self._input_queue.resume_consuming()
+
     def _work_once(self):
         with self._lock:
             if self._stopping.is_set():
                 return False
             now = self._clock()
-            pending = [(client_id, job_id, job) for client_id, state in self._clients.items()
-                       for job_id, job in state.jobs.items() if not job.settled]
-            # Keep only one active file/result. HTTP backoff jobs have no file,
-            # so another eligible job may run while their deadlines are pending.
-            retained = [item for item in pending if item[2].raw is not None or item[2].selected is not None]
-            candidates = retained if retained else pending
+            candidates = self._candidates()
             work = next((item for item in candidates if item[2].retry_at <= now and
                          (item[2].raw is not None or item[2].selected is not None or item[2].next_attempt_at <= now)), None)
         if work is None:
@@ -475,6 +482,7 @@ class ImageDownloader(ClientCleanup):
                 if client_id not in self._finished:
                     raise
             logging.info("Cliente %s: trabajo Q2 %s omitido; el estado del cliente ya se cerro", client_id, job_id)
+        self._resume_input()
         return True
 
     def _drop_extra(self, client_id, state):
@@ -484,14 +492,23 @@ class ImageDownloader(ClientCleanup):
             for job in state.jobs.values():
                 if job.raw is not None and job.raw["path"] not in live:
                     self._images.delete(job.raw)
-        self._wake.set()
+        self._wake.notify_all()
+        self._resume_input()
 
     def _work_loop(self):
         try:
             while not self._stopping.is_set():
-                self._wake.clear()
-                if not self._work_once():
-                    self._wake.wait(min(self._retry_seconds, 0.5))
+                with self._wake:
+                    if self._stopping.is_set():
+                        break
+                    deadlines = [max(job.retry_at, job.next_attempt_at
+                                     if job.raw is None and job.selected is None else 0)
+                                 for _, _, job in self._candidates()]
+                    delay = max(0, min(deadlines) - self._clock()) if deadlines else None
+                    if delay != 0:
+                        self._wake.wait(delay)
+                        continue
+                self._work_once()
         except DownloadCancelled:
             if not self._stopping.is_set():
                 self._fail(RuntimeError("Descarga cancelada sin detener el worker"))

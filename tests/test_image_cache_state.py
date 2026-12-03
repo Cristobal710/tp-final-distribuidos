@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from common.protocol import cache_protocol as rpc, q2_stream
 from common.protocol.external import ProtocolError
-from nodes.image_cache.cache_state import CacheStorage
+from nodes.image_cache.cache_state import CacheStorage, GLOBAL_KEY
 
 
 class ImageCacheStateTest(unittest.TestCase):
@@ -111,7 +111,7 @@ class ImageCacheStateTest(unittest.TestCase):
                 finish.set()
             self.assertEqual(sorted(future.result(timeout=5) for future in pending), [False, False, False, True])
         self.assertEqual(json.loads((fresh / 'volume.json').read_text()), {'format': 2, 'kind': 'q2-image-cache'})
-        self.assertEqual({path.name for path in fresh.iterdir()}, {'leader.lock', 'volume.json'})
+        self.assertEqual({path.name for path in fresh.iterdir()}, {'init.lock', 'volume.json'})
 
     def test_invalid_marker_and_required_mount_are_not_reinitialized(self):
         for number, invalid in enumerate(('{', '{"format": 1}')):
@@ -137,9 +137,9 @@ class ImageCacheStateTest(unittest.TestCase):
         directory.mkdir()
         important = directory / 'important'
         important.write_text('preserve')
-        with (directory / 'leader.lock').open('a+b') as lock:
+        with (directory / 'init.lock').open('a+b') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            with patch('nodes.image_cache.cache_state.time.monotonic', side_effect=(0, 10)):
+            with patch('nodes.image_cache.cache_state.INITIALIZE_WAIT_SECONDS', 0.02):
                 with self.assertRaisesRegex(RuntimeError, 'marker is missing'):
                     CacheStorage.initialize(directory)
         self.assertEqual(important.read_text(), 'preserve')
@@ -199,6 +199,17 @@ class ImageCacheStateTest(unittest.TestCase):
         with patch.object(self.state.global_log, 'append', side_effect=AssertionError('duplicate append')):
             self.assertEqual(self.state.committed_upload(retry), record)
             self.assertEqual(self.state.commit_upload(retry, record['reference']), record)
+
+    def test_recovery_rejects_missing_or_invalid_blob_fingerprints(self):
+        record = self.store(self.image_request(), b'image')
+        invalid = dict(record)
+        invalid.pop('fingerprint')
+        for broken in (invalid, dict(record, fingerprint='invalid')):
+            with self.subTest(record=broken), \
+                    patch.object(self.state.global_log, 'recover', return_value=iter([(GLOBAL_KEY, broken)])):
+                with self.assertRaises((KeyError, ProtocolError)):
+                    self.state.recover()
+                self.assertEqual(self.state.blobs, {})
 
     def test_first_url_binding_wins_but_pinned_digest_remains_accessible(self):
         first = self.image_request()

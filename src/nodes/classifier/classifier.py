@@ -87,7 +87,7 @@ class Classifier(ClientCleanup):
         self._recovered = recovered
         self._retry_seconds = retry_seconds
         self._lock = threading.RLock()
-        self._wake = threading.Event()
+        self._wake = threading.Condition(self._lock)
         self._stopping = threading.Event()
         self._deferred = {}
         self._error = None
@@ -130,8 +130,9 @@ class Classifier(ClientCleanup):
             raise self._error
 
     def stop(self):
-        self._stopping.set()
-        self._wake.set()
+        with self._wake:
+            self._stopping.set()
+            self._wake.notify_all()
         self._stop_consumer(self._classification_queue)
 
     @staticmethod
@@ -204,7 +205,7 @@ class Classifier(ClientCleanup):
                 logging.info("Cliente %s: entrada %s/%s registrada en el journal", client_id, source, value["msg_id"])
                 ack()
                 self._finish_if_drained(client_id)
-                self._wake.set()
+                self._wake.notify_all()
         except Exception as error:
             self._fail(error)
             raise
@@ -314,12 +315,11 @@ class Classifier(ClientCleanup):
     def _send_outputs(self):
         try:
             while not self._stopping.is_set():
-                with self._lock:
+                with self._wake:
+                    self._wake.wait_for(lambda: self._stopping.is_set() or self._outbox.peek() is not None)
+                    if self._stopping.is_set():
+                        break
                     item = self._outbox.peek()
-                    self._wake.clear()
-                if item is None:
-                    self._wake.wait(STOP_POLL_SECONDS)
-                    continue
                 publisher = self._publisher(item.destination)
                 try:
                     publisher.send(item.body)

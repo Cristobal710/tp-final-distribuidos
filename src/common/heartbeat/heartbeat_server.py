@@ -1,13 +1,13 @@
 import os
 import socket
 import threading
+from common.wakeup import SocketWakeup
 
 PING = "PING"
 PONG = "PONG"
 OK = "ok"
 RECOVERING = "recuperando"
 MAX_DATAGRAM_BYTES = 1024
-POLL_SECONDS = 0.5
 
 
 def ping_message(token):
@@ -36,8 +36,10 @@ class HeartbeatServer:
         self._name = name if name is not None else os.environ.get("HEARTBEAT_NAME") or None
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._socket.bind((host, port))
-        self._socket.settimeout(POLL_SECONDS)
+        self._wakeup = SocketWakeup()
         self._state = OK
+        self._state_lock = threading.Lock()
+        self._ready_callbacks = []
         self._stopping = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
@@ -50,7 +52,21 @@ class HeartbeatServer:
         return self._state
 
     def set_state(self, state):
-        self._state = state
+        with self._state_lock:
+            self._state = state
+            callbacks = self._ready_callbacks if state == OK else []
+            if state == OK:
+                self._ready_callbacks = []
+        for callback in callbacks:
+            callback()
+
+    def when_ready(self, callback):
+        with self._state_lock:
+            ready = self._state == OK
+            if not ready:
+                self._ready_callbacks.append(callback)
+        if ready:
+            callback()
 
     def start(self):
         self._thread.start()
@@ -58,20 +74,24 @@ class HeartbeatServer:
 
     def stop(self):
         self._stopping.set()
-        if self._thread.is_alive():
+        self._wakeup.wake()
+        if self._thread.is_alive() and self._thread is not threading.current_thread():
             self._thread.join()
         self._socket.close()
+        self._wakeup.close()
+        with self._state_lock:
+            self._ready_callbacks.clear()
 
     def _serve(self):
         while not self._stopping.is_set():
+            if not self._wakeup.wait(self._socket) or self._stopping.is_set():
+                continue
             try:
                 message, address = self._socket.recvfrom(MAX_DATAGRAM_BYTES)
-            except TimeoutError:
-                continue
             except OSError:
                 if self._stopping.is_set():
                     return
-                continue
+                raise
             reply = pong_reply(message, self._state, self._name)
             if reply is None:
                 continue

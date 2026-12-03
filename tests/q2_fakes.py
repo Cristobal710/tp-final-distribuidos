@@ -63,6 +63,9 @@ class ConsumerQueue:
                 continue
             callback()
 
+    def resume_consuming(self):
+        pass
+
 
 class GroupControl(OutputQueue):
 

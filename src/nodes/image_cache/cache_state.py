@@ -4,13 +4,14 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import time
+import threading
 
 from common.protocol import cache_protocol, q2_stream
 from common.protocol.external import ProtocolError
 from common.protocol.image_stream import validate_file
 from common.storage import JsonlRecoveryLog
 from common.storage.image_store import ImageStore, sync_directory
+from common.storage.file_lock import acquire_lock
 
 FORMAT = {"format": 2, "kind": "q2-image-cache"}
 GLOBAL_KEY = "q2-cache-blobs"
@@ -51,27 +52,17 @@ class CacheStorage:
         if marker.exists():
             storage._check_marker()
             return False
-        descriptor = (directory / 'leader.lock').open('a+b')
+        descriptor = (directory / 'init.lock').open('a+b')
         try:
-            deadline = time.monotonic() + INITIALIZE_WAIT_SECONDS
-            while True:
-                try:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    # Another starter may have finished setup and already
-                    # become the long-lived leader. Do not wait for it to exit.
-                    if marker.exists():
-                        storage._check_marker()
-                        return False
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("Cache initialization is locked but its marker is missing")
-                    time.sleep(0.05)
+            try:
+                acquire_lock(descriptor, threading.Condition(), timeout=INITIALIZE_WAIT_SECONDS)
+            except TimeoutError as error:
+                raise RuntimeError("Cache initialization is locked but its marker is missing") from error
             if marker.exists():
                 storage._check_marker()
                 return False
             temporary = directory / '.volume.json.tmp'
-            if any(entry.name not in ('leader.lock', temporary.name) for entry in directory.iterdir()):
+            if any(entry.name not in ('leader.lock', 'init.lock', temporary.name) for entry in directory.iterdir()):
                 raise RuntimeError("Refusing to initialize a nonempty unmarked cache")
             # This reserved temporary is the only residue allowed from an
             # interrupted first setup; actual unmarked cache data is rejected.
@@ -93,14 +84,18 @@ class CacheStorage:
     def owned(self):
         return self._lock is not None
 
-    def acquire(self):
+    def acquire(self, *, condition=None, cancelled=lambda: False):
         if self.owned:
             raise RuntimeError("Cache ownership already held")
         self._check_directory()
         self._check_marker()
         descriptor = (self.directory / 'leader.lock').open('a+b')
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if condition is None:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            elif not acquire_lock(descriptor, condition, cancelled):
+                descriptor.close()
+                return False
         except BlockingIOError:
             descriptor.close()
             return False
@@ -110,14 +105,14 @@ class CacheStorage:
         self._lock = descriptor
         return True
 
-    def recover(self, progress=None):
+    def recover(self):
         if not self.owned:
             raise RuntimeError("Storage lock must precede journal construction/replay")
         # JsonlRecoveryLog can create directories and truncate torn tails.
         self.state = CacheState(JsonlRecoveryLog(self.directory / 'global_log'),
                                 JsonlRecoveryLog(self.directory / 'clients_log'),
                                 ImageStore(self.directory))
-        self.state.recover(progress=progress)
+        self.state.recover()
         return self.state
 
     def release(self):
@@ -134,7 +129,7 @@ class CacheState:
         self.blobs, self.urls, self.operations, self.jobs = {}, {}, {}, {}
         self.closed = set()
 
-    def recover(self, progress=None):
+    def recover(self):
         self.blobs.clear()
         self.urls.clear()
         self.operations.clear()
@@ -144,28 +139,23 @@ class CacheState:
             if stream != GLOBAL_KEY or record is None or record.get('event') != 'BLOB_COMMITTED':
                 raise ValueError("Invalid global cache journal")
             self._apply_blob(record)
-            if progress:
-                progress()
         for client_id, record in self.clients_log.recover():
             if record is None:
                 self.closed.add(client_id)
             else:
                 self._apply_job(client_id, record)
-            if progress:
-                progress()
         for reference in self.blobs.values():
             path = self.images.path(reference)
             if not path.is_file() or path.stat().st_size != reference['size']:
                 raise OSError("Committed cache blob is missing or truncated")
-            if progress:
-                progress()
         self.images.reconcile(self.blobs.values())
 
     def _apply_blob(self, record):
         reference = record['reference']
         validate_file(reference['size'], reference['sha256'])
         self.images.path(reference)
-        operation, signature = record['operation_id'], record['fingerprint']
+        operation = record['operation_id']
+        validate_file(1, record['fingerprint'])
         existing = self.operations.get(operation)
         if existing is not None and existing != record:
             raise ValueError("Conflicting committed cache operation")

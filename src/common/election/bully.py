@@ -48,7 +48,7 @@ class Bully:
         self.start()
         while not self._stopping:
             received = (self._transport.receive_nowait() if self._receive_backlog else
-                        self._transport.receive(min(0.5, self._wait_seconds())))
+                        self._transport.receive(self._wait_seconds()))
             if self._stopping:
                 break
             handled = 0
@@ -67,6 +67,7 @@ class Bully:
 
     def stop(self):
         self._stopping = True
+        self._transport.wake()
 
     def start(self):
         self._start_election()

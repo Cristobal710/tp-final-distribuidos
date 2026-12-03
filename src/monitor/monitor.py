@@ -6,7 +6,7 @@ import time
 import uuid
 from concurrent.futures import Future
 
-from common.election.bully import Bully, ELECTING, FOLLOWER, LEADER, ELECTION, ANSWER, COORDINATOR
+from common.election.bully import Bully, ELECTING, FOLLOWER, LEADER
 from common.heartbeat import parse_pong
 from status_server import StatusSnapshot
 

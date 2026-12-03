@@ -2,7 +2,6 @@ import socket
 import threading
 import time
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 from common.client_control import ClientControlListener
@@ -36,14 +35,18 @@ class FakeControlInput:
     def close(self):
         self.closed = True
 
+    def resume_consuming(self):
+        pass
+
 
 class ClientControlListenerTest(unittest.TestCase):
 
-    def listen(self, on_abort, ready=lambda: True, on_done=None):
+    def listen(self, on_abort, start=True, on_done=None):
         self.input = FakeControlInput()
         self.errors = []
-        listener = ClientControlListener(lambda: self.input, on_abort, self.errors.append, on_done=on_done,
-                                         ready=ready).start()
+        listener = ClientControlListener(lambda: self.input, on_abort, self.errors.append, on_done=on_done)
+        if start:
+            listener.start()
         self.addCleanup(listener.close)
         return listener
 
@@ -60,10 +63,9 @@ class ClientControlListenerTest(unittest.TestCase):
         ack.assert_called_once_with()
 
     def test_does_not_listen_until_the_node_recovered(self):
-        recovered = threading.Event()
-        self.listen(Mock(), ready=recovered.is_set)
-        self.assertFalse(self.input.consuming.wait(0.5))
-        recovered.set()
+        listener = self.listen(Mock(), start=False)
+        self.assertFalse(self.input.consuming.is_set())
+        listener.start()
         self.assertTrue(self.input.consuming.wait(2))
 
     def test_drops_anything_that_is_not_a_client_control(self):
@@ -119,11 +121,17 @@ class FakeResults:
     def start(self):
         pass
 
+    def wake_waiters(self):
+        for session in self.sessions.values():
+            session.wakeup.wake()
+
     def close(self):
-        pass
+        for session in self.sessions.values():
+            session.wakeup.close()
 
     def register(self, client_id, sock):
-        self.sessions[client_id] = SimpleNamespace(done=threading.Event(), failed=False)
+        from results import _Session
+        self.sessions[client_id] = _Session(sock, {})
         return self.sessions[client_id]
 
     def finish_input(self, client_id, batches):
@@ -202,14 +210,14 @@ class GatewayClientControlTest(unittest.TestCase):
             external.send_message(sock, external.MsgType.END_OF_DATA)
             session = self.results.sessions[self.client_id()]
             session.failed = True
-            session.done.set()
+            session.finish()
             self.wait_for(lambda: self.control.messages)
 
     def test_a_client_that_got_all_its_results_is_announced_as_done_and_not_aborted(self):
         with self.connect() as sock:
             external.send_message(sock, external.MsgType.END_OF_DATA)
             client_id = self.client_id()
-            self.results.sessions[client_id].done.set()
+            self.results.sessions[client_id].finish()
             self.wait_for(lambda: self.control.messages)
         time.sleep(1.5)
         [(kind, value)] = self.published()

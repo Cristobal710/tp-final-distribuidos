@@ -11,6 +11,7 @@ from common.eof import UpstreamTracker
 from common.eof.q1_tracker import Q1Tracker
 from common.eof.q2_tracker import Q2Tracker
 from common.protocol import external, internal, image_stream, q2_stream
+from common.wakeup import SocketWakeup
 from image_spool import ImageSpool
 
 
@@ -25,13 +26,18 @@ class _Session:
     input_finished: bool = False
     failed: bool = False
     client_id: str = ""
+    wakeup: object = field(default_factory=SocketWakeup)
+
+    def finish(self):
+        self.done.set()
+        self.wakeup.wake()
 
 
 class Results:
     """Passively stage system output and forward it on the client's socket."""
 
-    def __init__(self, open_queue, expected_origins, completion_notifier=None, *, gateway_id=0,
-                 downloader_amount=1, spool_directory=None, max_image_senders=2):
+    def __init__(self, open_queue, expected_origins, *, gateway_id=0,
+                 spool_directory=None, max_image_senders=2):
         if set(expected_origins) != {1, 2, 3, 4, 5} or min(expected_origins.values()) < 1:
             raise ValueError("Se necesitan cantidades de origenes para las cinco consultas")
         if type(max_image_senders) is not int or max_image_senders < 1:
@@ -56,8 +62,6 @@ class Results:
         self._active_images = {}
         self._senders = []
         self._max_senders = max_image_senders
-        # Older callers may still supply this argument. It is deliberately never
-        # started or used: the gateway publishes no worker coordination messages.
 
     def _start_senders(self):
         with self._condition:
@@ -82,6 +86,11 @@ class Results:
         with self._condition:
             self._condition.notify_all()
 
+    def wake_waiters(self):
+        with self._lock:
+            for session in self._sessions.values():
+                session.wakeup.wake()
+
     def close(self):
         if self._closed:
             return
@@ -97,11 +106,13 @@ class Results:
             self._thread.join(timeout=10)
         for thread in self._senders:
             thread.join()
+        for session in sessions:
+            session.wakeup.close()
         self._spool.close()
         self._closed = True
 
     def wait_idle(self, timeout=5):
-        """Wait for staged output delivery, excluding incomplete image streams."""
+        """Synchronize delivery in tests, excluding incomplete image streams."""
         deadline = time.monotonic() + timeout
         with self._condition:
             while self._busy_clients or self._spool.pending():
@@ -113,22 +124,24 @@ class Results:
             raise self._error
 
     def register(self, client_id, sock):
-        session = _Session(sock, {q: UpstreamTracker(n, check_total=q in (1, 2), check_received=True)
-                                  for q, n in self._expected.items()})
-        session.trackers[1] = Q1Tracker(self._expected[1])
-        session.trackers[2] = Q2Tracker(self._expected[2])
-        session.client_id = client_id
         with self._lock:
             if client_id in self._sessions or client_id in self._completed or client_id in self._failed:
                 raise ValueError("client_id no puede reutilizarse")
+            session = _Session(sock, {q: UpstreamTracker(n, check_total=q in (1, 2), check_received=True)
+                                      for q, n in self._expected.items()})
+            session.trackers[1] = Q1Tracker(self._expected[1])
+            session.trackers[2] = Q2Tracker(self._expected[2])
+            session.client_id = client_id
             self._sessions[client_id] = session
         return session
 
     def unregister(self, client_id):
         with self._lock:
             session = self._sessions.pop(client_id, None)
-            if session is not None and session.failed:
-                self._failed.add(client_id)
+            if session is not None:
+                session.wakeup.close()
+                if session.failed:
+                    self._failed.add(client_id)
             # Serialize with intake and sender claims. A running sender retains
             # its file until complete(); other partial/queued images cannot be
             # completed once their client has disconnected.
@@ -277,7 +290,7 @@ class Results:
     @staticmethod
     def _fail(session):
         session.failed = True
-        session.done.set()
+        session.finish()
         try:
             session.socket.shutdown(socket.SHUT_RDWR)
         except (AttributeError, OSError):
@@ -363,4 +376,4 @@ class Results:
             external.send_message(session.socket, external.MsgType.ALL_DONE)
             with self._lock:
                 self._completed.add(session.client_id)
-            session.done.set()
+            session.finish()

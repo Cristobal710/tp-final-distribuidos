@@ -48,7 +48,6 @@ def main(argv=None):
     if not gateway_ids or min(gateway_ids) < 0:
         raise ValueError('Invalid gateway destinations')
     idle = _positive_float('IMAGE_TRANSFER_IDLE_SECONDS', '30')
-    watchdog_seconds = _positive_float('CACHE_WATCHDOG_SECONDS', str(max(60.0, idle * 2)))
     transfer_port = int(os.environ.get('IMAGE_TRANSFER_PORT', '9100'))
     with ExitStack() as cleanup:
         elected = threading.Event()
@@ -57,11 +56,6 @@ def main(argv=None):
         cleanup.callback(heartbeat.stop)
         transport = UdpTransport(int(os.environ.get('CACHE_ELECTION_PORT', '9001')))
         cleanup.callback(transport.close)
-        election = Bully(cache_id, [f'image_cache_{index}' for index in range(amount)], transport,
-                         ping_interval=_positive_float('PING_INTERVAL_SECONDS', '1'),
-                         missed_pings=int(os.environ.get('MISSED_PINGS', '3')),
-                         election_timeout=_positive_float('ELECTION_TIMEOUT_SECONDS', '2'),
-                         on_elected=elected.set, on_demoted=elected.clear)
         service = ImageCacheService(
             storage,
             lambda: MessageMiddlewareQueueRabbitMQ(host, request_queue, exclusive=True),
@@ -72,14 +66,13 @@ def main(argv=None):
             max_pending=int(os.environ.get('CACHE_MAX_PENDING_COMMANDS', '64')),
             idle_seconds=idle, on_ready=lambda ready: heartbeat.set_state(OK if ready else RECOVERING),
         )
-        watchdog_stop = threading.Event()
 
-        def watchdog():
-            while not watchdog_stop.wait(min(1.0, watchdog_seconds / 4)):
-                if not service.healthy(watchdog_seconds):
-                    logging.critical('El bucle de estado o transferencias de cache dejo de avanzar; se termina el proceso')
-                    # Do not release the lock while a wedged file writer could still execute.
-                    os._exit(1)
+        election = Bully(cache_id, [f'image_cache_{index}' for index in range(amount)], transport,
+                         ping_interval=_positive_float('PING_INTERVAL_SECONDS', '1'),
+                         missed_pings=int(os.environ.get('MISSED_PINGS', '3')),
+                         election_timeout=_positive_float('ELECTION_TIMEOUT_SECONDS', '2'),
+                         on_elected=lambda: service.set_elected(True),
+                         on_demoted=lambda: service.set_elected(False))
 
         def election_loop():
             try:
@@ -89,7 +82,6 @@ def main(argv=None):
                 service.stop()
 
         election_thread = threading.Thread(target=election_loop, name='cache-election')
-        watchdog_thread = threading.Thread(target=watchdog, name='cache-watchdog', daemon=True)
 
         def stop(signum=None, frame=None):
             election.stop()
@@ -97,10 +89,8 @@ def main(argv=None):
 
         def shutdown():
             stop()
-            watchdog_stop.set()
-            for thread in (election_thread, watchdog_thread):
-                if thread.ident is not None:
-                    thread.join()
+            if election_thread.ident is not None:
+                election_thread.join()
 
         cleanup.callback(shutdown)
         # Configuration and local storage are valid. Remain responsive while the
@@ -114,7 +104,6 @@ def main(argv=None):
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         election_thread.start()
-        watchdog_thread.start()
         service.run()
     return 0
 

@@ -2,13 +2,11 @@ import logging
 import os
 import threading
 
-from common.heartbeat import OK
 from common.protocol import external, internal
 
 EXCHANGE = "control_clientes"
 ROUTING_KEY = "cliente"
 STOP_SECONDS = 5
-READY_POLL_SECONDS = 0.2
 
 
 def client_control_queue(node):
@@ -42,28 +40,33 @@ def open_client_control_output(host):
 
 def listen_client_control(heartbeat, on_abort, on_error, on_done=None):
     host, node = os.environ["RABBITMQ_HOST"], os.environ["HEARTBEAT_NAME"]
-    return ClientControlListener(lambda: open_client_control_input(host, node), on_abort, on_error,
-                                 on_done=on_done, ready=lambda: heartbeat.state == OK).start()
+    listener = ClientControlListener(lambda: open_client_control_input(host, node), on_abort, on_error,
+                                     on_done=on_done)
+    heartbeat.when_ready(listener.start)
+    return listener
 
 
 class ClientControlListener:
 
-    def __init__(self, open_input, on_abort, on_error, *, on_done=None, ready=lambda: True):
+    def __init__(self, open_input, on_abort, on_error, *, on_done=None):
         self._open_input = open_input
         self._on_abort = on_abort
         self._on_done = on_done
         self._on_error = on_error
-        self._ready = ready
+        self._lifecycle = threading.Lock()
         self._input = None
         self._stopping = threading.Event()
         self._thread = threading.Thread(target=self._run, name="client-control", daemon=True)
 
     def start(self):
-        self._thread.start()
+        with self._lifecycle:
+            if not self._stopping.is_set() and self._thread.ident is None:
+                self._thread.start()
         return self
 
     def stop(self):
-        self._stopping.set()
+        with self._lifecycle:
+            self._stopping.set()
         if self._input is not None:
             try:
                 self._input.stop_consuming()
@@ -79,9 +82,6 @@ class ClientControlListener:
             self._thread.join(timeout)
 
     def _run(self):
-        while not self._ready():
-            if self._stopping.wait(READY_POLL_SECONDS):
-                return
         try:
             self._input = self._open_input()
             if not self._stopping.is_set():

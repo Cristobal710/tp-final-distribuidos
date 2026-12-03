@@ -36,10 +36,12 @@ class QueueCapacityTest(unittest.TestCase):
             elif count == 2:
                 self.assertIsNone(queue._consumer_tag)
                 capacity[0] = True
+                queue.resume_consuming()
             else:
                 self.assertEqual(queue._consumer_tag, "second")
                 queue._stop_consuming_now()
 
+        connection.add_callback_threadsafe.side_effect = lambda callback: callback()
         connection.process_data_events.side_effect = events
         queue.start_consuming(callback, can_accept=lambda: capacity[0])
         self.assertEqual(calls[:2], ["cancel", "ack"])

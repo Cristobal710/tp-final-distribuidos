@@ -70,10 +70,11 @@ def main():
 
     def lock_owner(container):
         code = (
-            "import os; inode=str(os.stat('/data/cache/leader.lock').st_ino); "
-            "lines=open('/proc/locks').readlines(); "
-            "print(any(len(p:=line.split())>5 and p[1]=='FLOCK' and p[4]=='1' "
-            "and p[5].endswith(':'+inode) for line in lines))"
+            "import os; from pathlib import Path; "
+            "fds=Path('/proc/1/fd'); "
+            "print(any(os.readlink(fd)=='/data/cache/leader.lock' and "
+            "'FLOCK' in Path('/proc/1/fdinfo',fd.name).read_text() "
+            "for fd in fds.iterdir()))"
         )
         return run_python(container, code) == 'True'
 

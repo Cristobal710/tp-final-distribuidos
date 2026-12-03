@@ -97,9 +97,11 @@ class Q2ProtocolTest(unittest.TestCase):
                 q2.images(dict(value, **fields))
 
     def test_invalid_outcome_cannot_win(self):
-        value = decoded(internal.encode_q2_outcome("c1", 0, "b0:b:i0", "success", [[None, None, [0, 255]]]))
-        for fields in ({"rows": [[None, None, [True]]]}, {"rows": [[None, None, [256]]]},
-                       {"rows": []}, {"rows": [[None, None, []]]}, {"outcome": "unknown"},
+        value = dict(type=internal.MsgType.RESULTS, client_id="c1", gateway_id=0, query=2,
+                     msg_id="b0:b:i0:q2", outcome="skip", rows=[], reason="404")
+        self.assertEqual(decoded(external.serialize(value)), value)
+        for fields in ({"rows": [[None, None, [0, 255]]]}, {"reason": ""}, {"reason": None},
+                       {"outcome": "success", "rows": [[None, None, [0, 255]]]}, {"outcome": "unknown"},
                        {"msg_id": "b0:b:i-1:q2"}, {"gateway_id": True}):
             with self.subTest(fields=fields), self.assertRaises(external.ProtocolError):
                 internal.decode(external.serialize(dict(value, **fields)))
@@ -107,10 +109,6 @@ class Q2ProtocolTest(unittest.TestCase):
             with self.assertRaises(external.ProtocolError):
                 internal.encode_q2_manifest("c1", 0, "b0:b", jobs)
 
-    def test_status_roundtrip_and_old_worker_eof_is_rejected(self):
-        request = decoded(internal.encode_q2_status_request("c1", 0, "b0:b:i0", 2, "boot:1"))
-        reply = decoded(internal.encode_q2_status_reply(request, "RESOLVED", "skip"))
-        self.assertEqual(reply["correlation_id"], "boot:1")
-        self.assertEqual(reply["outcome"], "skip")
+    def test_old_worker_eof_is_rejected(self):
         with self.assertRaises(external.ProtocolError):
             internal.decode(internal.encode_eof("c1", 0, "image_downloader_0", 1, 1, 1, 2))

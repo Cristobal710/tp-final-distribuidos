@@ -29,6 +29,9 @@ class FakeTransport:
         sent, self.sent = self.sent, []
         return sent
 
+    def wake(self):
+        pass
+
 
 class Clock:
 

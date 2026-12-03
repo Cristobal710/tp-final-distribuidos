@@ -38,6 +38,7 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
         self._consumer_tag = None
         self._publishing_confirmed = False
         self._capacity_loop = False
+        self._refresh_capacity = None
         self._stop_requested = False
         self._exclusive = exclusive
 
@@ -123,21 +124,32 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
 
             callback(body, ack, lambda: channel.basic_reject(delivery_tag=method.delivery_tag, requeue=True))
 
+        def refresh():
+            if self._stop_requested or not can_accept():
+                pause()
+            elif self._consumer_tag is None:
+                self._consumer_tag = self._channel.basic_consume(
+                    queue=self._queue_name, on_message_callback=delivery,
+                    **({'exclusive': True} if self._exclusive else {}))
+
+        self._refresh_capacity = refresh
         try:
+            refresh()
             while not self._stop_requested:
-                if can_accept():
-                    if self._consumer_tag is None:
-                        self._consumer_tag = self._channel.basic_consume(
-                            queue=self._queue_name, on_message_callback=delivery,
-                            **({'exclusive': True} if self._exclusive else {}))
-                else:
-                    pause()
-                self._connection.process_data_events(time_limit=0.2)
+                self._connection.process_data_events(time_limit=None)
         finally:
             try:
                 pause()
             finally:
                 self._capacity_loop = False
+                self._refresh_capacity = None
+
+    def resume_consuming(self):
+        """Notify the connection owner after application capacity changes."""
+        def refresh():
+            if self._refresh_capacity is not None:
+                self._refresh_capacity()
+        self.run_in_consumer_thread(refresh)
 
     # Pide cortar el consumo de forma segura desde otro hilo o desde un handler de senal.
     def stop_consuming(self):

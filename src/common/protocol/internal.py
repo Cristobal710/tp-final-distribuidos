@@ -1,5 +1,5 @@
 from enum import IntEnum
-from typing import List, NamedTuple, Optional
+from typing import NamedTuple, Optional
 
 from . import articles, external, q2
 
@@ -22,8 +22,7 @@ class MsgType(IntEnum):
     FINAL_AVERAGE = 13
     CLIENT_DONE = 14
     Q2_MANIFEST = 15
-    Q2_STATUS_REQUEST = 16
-    Q2_STATUS_REPLY = 17
+    # 16 and 17 were retired with gateway status feedback.
     CLIENT_ABORT = 18
 
 
@@ -64,13 +63,6 @@ class ImageRequest(NamedTuple):
     name: Optional[str]
     url: Optional[str]
     image_url: Optional[str]
-
-
-# Los bytes originales de la imagen se transportan como enteros porque el protocolo usa JSON.
-class Q2Result(NamedTuple):
-    name: Optional[str]
-    url: Optional[str]
-    image_bytes: List[int]
 
 
 # Fila del resultado de Q1.
@@ -176,32 +168,6 @@ def encode_q2_source_control(kind, value):
         raise external.ProtocolError("Tipo de control Q2 invalido")
     q2.source(value, kind == MsgType.EOF)
     return external.serialize(dict(value, type=kind, query=2, stage="classifier"))
-
-
-def encode_q2_status_request(client_id, gateway_id, job_id, downloader_id, correlation_id):
-    value = dict(type=MsgType.Q2_STATUS_REQUEST, client_id=client_id, gateway_id=gateway_id,
-                 query=2, job_id=job_id, downloader_id=downloader_id, correlation_id=correlation_id)
-    q2.status(value)
-    return external.serialize(value)
-
-
-def encode_q2_status_reply(request, status, outcome=None):
-    value = {key: request[key] for key in
-             ("client_id", "gateway_id", "job_id", "downloader_id", "correlation_id")}
-    value.update(type=MsgType.Q2_STATUS_REPLY, query=2, status=status)
-    if outcome is not None:
-        value["outcome"] = outcome
-    q2.status(value, reply=True)
-    return external.serialize(value)
-
-
-def encode_q2_outcome(client_id, gateway_id, job_id, outcome, rows=(), reason=None):
-    value = dict(type=MsgType.RESULTS, client_id=client_id, gateway_id=gateway_id,
-                 query=2, msg_id=job_id + ":q2", outcome=outcome, rows=[list(row) for row in rows])
-    if reason is not None:
-        value["reason"] = reason
-    q2.outcome(value)
-    return external.serialize(value)
 
 
 def encode_partial_average(client_id, gateway_id, partial_average, msg_id=None):
@@ -363,8 +329,6 @@ def decode(message):
                 raise external.ProtocolError("La URL tiene que ser un string o null")
     if msg_type == MsgType.Q2_MANIFEST:
         q2.manifest(value)
-    elif msg_type in (MsgType.Q2_STATUS_REQUEST, MsgType.Q2_STATUS_REPLY):
-        q2.status(value, reply=msg_type == MsgType.Q2_STATUS_REPLY)
     elif msg_type == MsgType.RESULTS and value.get("query") == 2:
         q2.outcome(value)
     elif msg_type in (MsgType.EOF, MsgType.LATE_EOF) and value.get("query") == 2:

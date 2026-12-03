@@ -46,7 +46,7 @@ class FilterBiography(ClientCleanup):
                             images_queue=images_queue, results_prefix=results_prefix)
         self._clients, self._finished = {}, set()
         self._lock = threading.RLock()
-        self._wake = threading.Event()
+        self._wake = threading.Condition(self._lock)
         self._stopping = threading.Event()
         self._control_ready = threading.Event()
         self._recovered = recovered
@@ -93,6 +93,13 @@ class FilterBiography(ClientCleanup):
         if self._error:
             raise self._error
 
+    def _resume_input(self):
+        if self._bio_queue is not None:
+            self._bio_queue.resume_consuming()
+
+    def _drop_extra(self, client_id, state):
+        self._resume_input()
+
     def can_accept(self):
         with self._lock:
             return not self._stopping.is_set() and self._outbox.pending_bytes < self._max_pending_bytes
@@ -106,8 +113,9 @@ class FilterBiography(ClientCleanup):
                 logging.exception("No se pudo detener un consumidor")
 
     def stop(self):
-        self._stopping.set()
-        self._wake.set()
+        with self._wake:
+            self._stopping.set()
+            self._wake.notify_all()
         self._stop_consumer(self._bio_queue)
         self._stop_consumer(self._control_input)
 
@@ -178,7 +186,7 @@ class FilterBiography(ClientCleanup):
                 if not self._duplicate(client_id, value["gateway_id"], key, signature):
                     self._commit(client_id, record)
                 ack()
-                self._wake.set()
+                self._wake.notify_all()
         except Exception as error:
             self._fail(error)
             raise
@@ -307,11 +315,12 @@ class FilterBiography(ClientCleanup):
                 publisher.send(item.body)
             except Exception as error:
                 logging.warning("Salida del filtro pendiente; se reintentara: %s", error)
-                self._wake.wait(self._retry_seconds)
+                self._stopping.wait(self._retry_seconds)
                 return True
             with self._lock:
                 if self._outbox.contains(item.key) and not self._stopping.is_set():
                     self._outbox.confirm(item.client_id, item.message_id, item.destination)
+            self._resume_input()
             return True
         finally:
             with self._lock:
@@ -320,9 +329,13 @@ class FilterBiography(ClientCleanup):
     def _send_outputs(self):
         try:
             while not self._stopping.is_set():
-                self._wake.clear()
-                if not self._send_one():
-                    self._wake.wait(0.2)
+                with self._wake:
+                    self._finish_closing()
+                    self._wake.wait_for(lambda: self._stopping.is_set() or self._outbox.peek() is not None
+                                        or any(state.closing for state in self._clients.values()))
+                    if self._stopping.is_set():
+                        break
+                self._send_one()
             if self._error is None:
                 with self._lock:
                     self._finish_closing()

@@ -9,7 +9,9 @@ import time
 import unittest
 from unittest.mock import patch
 
+from common.heartbeat import HeartbeatServer, OK, RECOVERING
 from common.protocol import cache_protocol as rpc, image_stream, q2_stream
+from common.storage.image_store import file_digest
 from nodes.image_cache.cache_service import ImageCacheService
 from nodes.image_cache.cache_state import CacheStorage
 
@@ -57,6 +59,9 @@ class _Consumer:
 
     def close(self):
         self.stop_event.set()
+
+    def resume_consuming(self):
+        pass
 
 
 class _Broker:
@@ -125,10 +130,10 @@ class ImageCacheServiceTest(unittest.TestCase):
         self.broker.send(self.register)
         self.assertEqual(self.broker.reply(self.register)['status'], 'JOB')
 
-    def _start(self):
+    def _start(self, on_ready=None):
         self.service = ImageCacheService(CacheStorage(self.volume), self.broker.open_consumer,
                                          self.broker.publisher, lambda replica: self.listener.getsockname(),
-                                         self.elected, downloader_amount=1, idle_seconds=1)
+                                         self.elected, downloader_amount=1, idle_seconds=1, on_ready=on_ready)
 
         def run():
             try:
@@ -178,6 +183,69 @@ class ImageCacheServiceTest(unittest.TestCase):
     def upload(self):
         return rpc.request('SET', 'IMAGE', 'client', 'b0:b:i0', 0, image_url='image',
                             size=len(self.data), sha256=self.digest)
+
+    def test_heartbeat_answers_during_blocked_work_and_reports_demotion_and_recovery(self):
+        self._stop()
+        heartbeat = HeartbeatServer(0, host='127.0.0.1', name='cache-test')
+        heartbeat.set_state(RECOVERING)
+        heartbeat.start()
+        self.addCleanup(heartbeat.stop)
+        self._start(on_ready=lambda ready: heartbeat.set_state(OK if ready else RECOVERING))
+
+        def probe(expected):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as connection:
+                connection.settimeout(2)
+                connection.sendto(b'PING cache-test:health', ('127.0.0.1', heartbeat.port))
+                self.assertEqual(connection.recvfrom(1024)[0], f'PONG cache-test:health {expected}'.encode())
+
+        probe(OK)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        register = self.service.state.register
+
+        def blocked(request):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('Test did not release cache work')
+            return register(request)
+
+        request = dict(self.register, job_id='b0:b:i1', request_id='blocked-job')
+        with patch.object(self.service.state, 'register', side_effect=blocked):
+            self.broker.send(request)
+            try:
+                self.assertTrue(entered.wait(3))
+                probe(OK)
+            finally:
+                release.set()
+            self.assertEqual(self.broker.reply(request)['status'], 'JOB')
+
+        self.service.set_elected(False)
+        wait_for(lambda: heartbeat.state == RECOVERING and not self.service.storage.owned)
+        probe(RECOVERING)
+        self.service.set_elected(True)
+        wait_for(lambda: heartbeat.state == OK)
+        probe(OK)
+        self.assertEqual(self.errors, [])
+
+    def test_demotion_during_upload_hashing_cancels_before_committing_the_file(self):
+        cancelled = threading.Event()
+
+        def demote_before_hashing(path, progress=None):
+            self.service.set_elected(False)
+            try:
+                return file_digest(path, progress=progress)
+            except ConnectionAbortedError:
+                cancelled.set()
+                raise
+
+        with patch('common.storage.image_store.file_digest', side_effect=demote_before_hashing):
+            self.broker.send(self.upload())
+            self.assertTrue(cancelled.wait(3), 'Hashing must still check for leadership loss')
+            wait_for(lambda: not self.service.storage.owned)
+        self.assertEqual(list((self.volume / 'blobs').iterdir()), [])
+        self.assertEqual(list((self.volume / 'tmp').iterdir()), [])
+        self.assertTrue(self.broker.output.empty(), 'A cancelled upload must not return SET_OK')
+        self.assertEqual(self.errors, [])
 
     def test_set_get_and_marker_use_one_consumer_and_bounded_file_transport(self):
         upload = self.upload()

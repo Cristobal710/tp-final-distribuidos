@@ -13,10 +13,6 @@ class MessageMiddlewareCloseError(Exception):
     pass
 
 
-class MessageMiddlewareDeleteError(Exception):
-    pass
-
-
 class MessageMiddleware(ABC):
 
     # Comienza a escuchar a la cola/exchange e invoca a on_message_callback tras
@@ -64,6 +60,11 @@ class MessageMiddlewareExchange(MessageMiddleware):
 
 
 class MessageMiddlewareQueue(MessageMiddleware):
+    @abstractmethod
+    def resume_consuming(self):
+        """Notify a paused consumer that application capacity may be available."""
+        pass
+
     @abstractmethod
     def start_consuming(self, on_message_callback, *, can_accept=None):
         pass

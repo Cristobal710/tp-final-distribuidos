@@ -1,3 +1,4 @@
+import queue
 import os
 import tempfile
 import threading
@@ -161,7 +162,8 @@ class FakePublisher:
         self.sent = []
         self.closed = False
         self.failure = failure
-        self.service_error = None
+        self._service_error = None
+        self._callbacks = queue.Queue()
         self.operations = [("open", threading.get_ident())]
         self.serviced = threading.Event()
         self.closed_event = threading.Event()
@@ -177,9 +179,22 @@ class FakePublisher:
             raise self.failure
         self.sent.append(message)
 
-    def process_events(self):
+    @property
+    def service_error(self):
+        return self._service_error
+
+    @service_error.setter
+    def service_error(self, error):
+        self._service_error = error
+        self._callbacks.put(lambda: None)
+
+    def run_in_consumer_thread(self, callback):
+        self._callbacks.put(callback)
+
+    def process_events(self, time_limit=None):
         self.operations.append(("events", threading.get_ident()))
         self.serviced.set()
+        self._callbacks.get()()
         if self.service_error is not None:
             raise self.service_error
 
@@ -251,6 +266,30 @@ class ReconnectingPublisherTest(unittest.TestCase):
         self.assertEqual(len(self.opened), 2)
         self.assertEqual(self.opened[1].sent, [b"3"])
 
+    def test_callback_failure_rejects_request_without_publishing(self):
+        publisher = self.make()
+        publisher.send(b"setup")
+        connection = self.opened[0]
+        self.assertTrue(connection.serviced.wait(2))
+        with patch.object(connection, "run_in_consumer_thread", side_effect=RuntimeError("callback failed")):
+            with self.assertRaisesRegex(RuntimeError, "callback failed"):
+                publisher.send(b"rejected")
+        publisher.send(b"after")
+        self.assertEqual(connection.sent, [b"setup", b"after"])
+
+    def test_fatal_idle_failure_allows_a_new_owner(self):
+        publisher = self.make()
+        publisher.send(b"setup")
+        connection = self.opened[0]
+        self.assertTrue(connection.serviced.wait(2))
+        connection.service_error = SystemExit("owner failed while idle")
+        self.assertTrue(connection.closed_event.wait(2))
+        publisher._owner.join(2)
+        self.assertFalse(publisher._owner.is_alive())
+        publisher.send(b"after")
+        self.assertEqual(len(self.opened), 2)
+        self.assertEqual(self.opened[1].sent, [b"after"])
+
     def test_initial_publication_failure_propagates(self):
         error = TimeoutError("confirmation timed out")
         self.fail_next = error
@@ -293,10 +332,10 @@ class ReconnectingPublisherTest(unittest.TestCase):
         release_owner = threading.Event()
 
         class DelayedPublisher(ReconnectingPublisher):
-            def _run(self, requests):
+            def _run(self):
                 if not release_owner.wait(5):
                     raise AssertionError("Test did not release owner")
-                super()._run(requests)
+                super()._run()
 
         publisher = DelayedPublisher(self.open_publisher)
         self.addCleanup(publisher.close)
@@ -323,7 +362,7 @@ class ReconnectingPublisherTest(unittest.TestCase):
             closer.join(2)
             if closer.is_alive():
                 # Rescue cleanup if a regression failed to enqueue the stop behind the pending request.
-                requests.put(_Request(_STOP), timeout=2)
+                publisher._submit(_Request(_STOP))
                 closer.join(2)
         self.assertFalse(closer.is_alive())
         self.assertFalse(owner.is_alive())

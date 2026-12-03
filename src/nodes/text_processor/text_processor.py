@@ -11,15 +11,11 @@ from common.protocol import external, internal
 from common.publisher.output_queue import OutputQueue
 from words import extract_words
 
-STOP_POLL_SECONDS = 1
-
-
 class ProcessedText(NamedTuple):
     url: Optional[str]
     until_2020: Optional[bool]
     language: Optional[str]
     words: List[str]
-    batch_id: Optional[str] = None
 
 
 @dataclass
@@ -56,7 +52,7 @@ class TextProcessor(ClientCleanup):
         self._outbox = OutputQueue(recovery_log)
         self._classifiers = self._tracker()
         self._lock = threading.RLock()
-        self._wake = threading.Event()
+        self._wake = threading.Condition(self._lock)
         self._stopping = threading.Event()
         self._control_ready = threading.Event()
         self._error = None
@@ -104,13 +100,18 @@ class TextProcessor(ClientCleanup):
         if self._error:
             raise self._error
 
+    def _resume_input(self):
+        if self._text_queue is not None:
+            self._text_queue.resume_consuming()
+
     def can_accept(self):
         with self._lock:
             return not self._stopping.is_set() and self._outbox.pending_bytes < self._max_pending_bytes
 
     def stop(self):
-        self._stopping.set()
-        self._wake.set()
+        with self._wake:
+            self._stopping.set()
+            self._wake.notify_all()
         for queue in (self._text_queue, self._control_input):
             if queue is not None:
                 try:
@@ -120,6 +121,7 @@ class TextProcessor(ClientCleanup):
 
     def _drop_extra(self, client_id, state):
         self._classifiers.forget(client_id)
+        self._resume_input()
 
     def close(self):
         self.stop()
@@ -193,7 +195,7 @@ class TextProcessor(ClientCleanup):
                 self._log.append(client_id, record)
                 self._apply(client_id, record)
                 ack()
-                self._wake.set()
+                self._wake.notify_all()
         except Exception as error:
             self._fail(error)
             raise
@@ -205,7 +207,7 @@ class TextProcessor(ClientCleanup):
             msg_id = value["msg_id"]
             if self._classifiers.is_complete(client_id) and msg_id not in self._classifiers.sent_ids(client_id):
                 raise ValueError("Texto no anunciado por los clasificadores")
-            texts = [ProcessedText(t.url, t.until_2020, t.language, extract_words(t.abstract, self._stop_words), msg_id)
+            texts = [ProcessedText(t.url, t.until_2020, t.language, extract_words(t.abstract, self._stop_words))
                      for t in value["texts"]]
             for output in self._outputs:
                 outputs.extend(output.prepare_batch(client_id, gateway_id, texts, msg_id))
@@ -290,18 +292,22 @@ class TextProcessor(ClientCleanup):
         with self._lock:
             if self._outbox.contains(item.key):
                 self._outbox.confirm(item.client_id, item.message_id, item.destination)
+        self._resume_input()
         return True
 
     def drain(self):
+        """Synchronously flush pending output for tests without starting worker threads."""
         while self._send_one():
             pass
 
     def _send_outputs(self):
         try:
             while not self._stopping.is_set():
-                self._wake.clear()
-                if not self._send_one():
-                    self._wake.wait(STOP_POLL_SECONDS)
+                with self._wake:
+                    self._wake.wait_for(lambda: self._stopping.is_set() or self._outbox.peek() is not None)
+                    if self._stopping.is_set():
+                        break
+                self._send_one()
         except Exception as error:
             self._fail(error)
         finally:

@@ -37,6 +37,9 @@ class BullyGroupTest(unittest.TestCase):
             def reply(self, address, payload):
                 test.messages.append((self.node, address[0], payload))
 
+            def wake(self):
+                pass
+
         def create(node):
             election = Bully(node, names, Transport(node), clock=lambda: self.now,
                              on_elected=lambda: self.transitions.append(('elected', node)),
@@ -130,6 +133,9 @@ class BullyReceiveLoopTest(unittest.TestCase):
             def reply(self, address, payload):
                 pass
 
+            def wake(self):
+                pass
+
         return QueuedTransport()
 
     @staticmethod
@@ -206,6 +212,9 @@ class BullyReceiveLoopTest(unittest.TestCase):
                 self.sent.append((name, payload))
 
             def reply(self, address, payload):
+                pass
+
+            def wake(self):
                 pass
 
         transport = BusyTransport()

@@ -32,7 +32,7 @@ def check_classifier(host, prefix, channel):
         env = dict(os.environ, PYTHONPATH=str(root / "src"), CLASSIFIER_ID="0", CLASSIFIER_AMOUNT="1",
                    RABBITMQ_HOST=host, CLASSIFICATION_QUEUE=data, CONTROL_EXCHANGE=exchange,
                    TEXT_QUEUE=text, BIO_QUEUE=bio, RESULTS_QUEUE_PREFIX=results,
-                   HEARTBEAT_PORT="0", DATA_DIR=directory,
+                   HEARTBEAT_PORT="0", HEARTBEAT_NAME=prefix + "-classifier", DATA_DIR=directory,
                    OUTBOX_MAX_PENDING_BYTES="1024")
 
         def start():

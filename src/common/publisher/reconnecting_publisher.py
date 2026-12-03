@@ -1,10 +1,9 @@
-import queue
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 
 
 _STOP = object()
-_POLL_SECONDS = 0.1
 
 
 @dataclass
@@ -14,116 +13,126 @@ class _Request:
     error: BaseException | None = None
 
 
-# Un unico hilo crea, usa y cierra la conexion; tambien atiende sus heartbeats cuando no hay envios.
 class ReconnectingPublisher:
-
+    """One connection owner; confirmed sends and lazy recovery without replay."""
     def __init__(self, open_publisher):
         self._open = open_publisher
         self._operations = threading.Lock()
+        self._condition = threading.Condition()
         self._owner = None
-        self._requests = None
+        self._publisher = None
+        self._requests = deque()
+        self._accepting = False
 
-    # Espera la confirmacion del broker. Un envio incierto nunca se repite automaticamente.
     def send(self, message):
         with self._operations:
-            if self._owner is None or not self._owner.is_alive():
-                self._requests = queue.Queue(maxsize=1)
-                self._owner = threading.Thread(
-                    target=self._run, args=(self._requests,), name="publisher-owner")
+            with self._condition:
+                start = not self._accepting
+            if start:
+                if self._owner is not None:
+                    self._owner.join()
+                with self._condition:
+                    self._accepting = True
+                    self._owner = threading.Thread(target=self._run, name='publisher-owner')
                 try:
                     self._owner.start()
                 except BaseException:
-                    self._owner = None
-                    self._requests = None
+                    with self._condition:
+                        self._owner = None
+                        self._accepting = False
                     raise
             request = _Request(message)
             self._submit(request)
             self._wait(request)
 
-    # Espera el envio activo, cierra en el hilo propietario y lo termina. Puede volver a usarse despues.
     def close(self):
         with self._operations:
             if self._owner is None:
                 return
-            if self._owner.is_alive():
-                try:
-                    self._submit(_Request(_STOP))
-                except RuntimeError:
-                    if self._owner.is_alive():
-                        raise
-            # Si se interrumpe la entrega de STOP, conservar las referencias permite reintentar close().
+            with self._condition:
+                accepting = self._accepting
+            if accepting:
+                self._submit(_Request(_STOP))
             self._owner.join()
             self._owner = None
-            self._requests = None
 
     def _submit(self, request):
-        # Un llamador interrumpido puede haber dejado una solicitud aceptada en la cola.
-        while self._owner.is_alive():
-            try:
-                self._requests.put(request, timeout=_POLL_SECONDS)
-                return
-            except queue.Full:
-                continue
-        raise RuntimeError("El hilo del publicador termino antes de aceptar el envio")
+        with self._condition:
+            self._condition.wait_for(lambda: not self._accepting or not self._requests)
+            if not self._accepting:
+                raise RuntimeError('El hilo del publicador termino antes de aceptar el envio')
+            self._requests.append(request)
+            self._condition.notify_all()
+            if self._publisher is not None:
+                # Wakes process_events(None); all actual connection operations
+                # continue on its owner thread.
+                try:
+                    self._publisher.run_in_consumer_thread(lambda: None)
+                except BaseException:
+                    self._requests.remove(request)
+                    self._condition.notify_all()
+                    raise
 
     def _wait(self, request):
-        while not request.done.wait(_POLL_SECONDS):
-            if not self._owner.is_alive() and not request.done.is_set():
-                raise RuntimeError("El hilo del publicador termino sin completar el envio")
+        request.done.wait()
         if request.error is not None:
             raise request.error
 
-    def _run(self, requests):
-        publisher = None
+    def _discard_current(self):
+        with self._condition:
+            publisher, self._publisher = self._publisher, None
+        if publisher is not None:
+            try:
+                publisher.close()
+            except Exception:
+                pass
+
+    def _run(self):
         request = None
         failure = None
         try:
             while True:
-                try:
-                    request = requests.get(timeout=_POLL_SECONDS)
-                except queue.Empty:
-                    if publisher is not None:
-                        try:
-                            publisher.process_events()
-                        except Exception:
-                            old, publisher = publisher, None
-                            self._discard(old)
+                with self._condition:
+                    if self._publisher is None:
+                        self._condition.wait_for(lambda: bool(self._requests))
+                    request = self._requests.popleft() if self._requests else None
+                    self._condition.notify_all()
+                    publisher = self._publisher
+                if request is None:
+                    try:
+                        publisher.process_events(time_limit=None)
+                    except Exception:
+                        self._discard_current()
                     continue
                 if request.message is _STOP:
                     break
                 try:
                     if publisher is None:
                         publisher = self._open()
+                        with self._condition:
+                            self._publisher = publisher
                     publisher.send(request.message)
                 except Exception as error:
                     request.error = error
-                    old, publisher = publisher, None
-                    self._discard(old)
+                    self._discard_current()
                 request.done.set()
                 request = None
         except BaseException as error:
             failure = error
         finally:
+            # Stop admission before draining, so submissions cannot race the
+            # owner's final completion notifications.
+            with self._condition:
+                self._accepting = False
+                pending = list(self._requests)
+                self._requests.clear()
+                self._condition.notify_all()
             try:
-                self._discard(publisher)
+                self._discard_current()
             except BaseException as error:
                 failure = failure or error
             if request is not None:
-                request.error = request.error or failure
-                request.done.set()
-            # Tambien cubre una solicitud aceptada justo cuando el propietario estaba terminando.
-            while True:
-                try:
-                    pending = requests.get_nowait()
-                except queue.Empty:
-                    break
-                pending.error = failure or RuntimeError("El hilo del publicador termino")
-                pending.done.set()
-
-    @staticmethod
-    def _discard(publisher):
-        if publisher is not None:
-            try:
-                publisher.close()
-            except Exception:
-                pass
+                pending.insert(0, request)
+            for item in pending:
+                item.error = item.error or failure or RuntimeError('El hilo del publicador termino')
+                item.done.set()

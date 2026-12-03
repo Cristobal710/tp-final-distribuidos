@@ -29,7 +29,6 @@ class _Request:
     connected: bool = False
     finished: bool = False
     finished_at: float = None
-    wake: threading.Event = field(default_factory=threading.Event)
     handler_done: threading.Event = field(default_factory=threading.Event)
 
 
@@ -42,15 +41,16 @@ class CacheClient:
         self.requester_id, self.publisher, self.store = requester_id, publisher, store
         self.rpc_timeout, self.idle_timeout = rpc_timeout, idle_timeout
         self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
         self._stopped = threading.Event()
         self._requests = {}
         self._handlers = set()
+        self._connections = set()
         self._capacity = threading.BoundedSemaphore(max_connections)
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._server.bind((host, port))
         self._server.listen(max_connections)
-        self._server.settimeout(0.2)
         self.port = self._server.getsockname()[1]
         self._thread = threading.Thread(target=self._accept, name=f"cache-tcp-{requester_id}")
 
@@ -61,8 +61,6 @@ class CacheClient:
         while not self._stopped.is_set():
             try:
                 connection, _ = self._server.accept()
-            except socket.timeout:
-                continue
             except OSError:
                 if self._stopped.is_set():
                     return
@@ -72,8 +70,13 @@ class CacheClient:
                 continue
             thread = threading.Thread(target=self._serve, args=(connection,), name="cache-file")
             with self._lock:
+                if self._stopped.is_set():
+                    connection.close()
+                    self._capacity.release()
+                    return
+                self._connections.add(connection)
                 self._handlers.add(thread)
-            thread.start()
+                thread.start()
 
     def _serve(self, connection):
         slot = None
@@ -102,7 +105,7 @@ class CacheClient:
                 # it. A duplicate connection must not finish the original one.
                 slot = candidate
                 slot.connection, slot.connected = connection, True
-                slot.wake.set()
+                self._condition.notify_all()
             if slot.source is not None:
                 image_stream.send_header(connection, header)
                 image_stream.send_file(connection, self.store.path(slot.source), size, cancelled=self._stopped)
@@ -130,7 +133,8 @@ class CacheClient:
                     slot.finished_at = time.monotonic()
                     slot.connection = None
                     slot.handler_done.set()
-                    slot.wake.set()
+                    self._condition.notify_all()
+                self._connections.discard(connection)
                 self._handlers.discard(threading.current_thread())
             self._capacity.release()
 
@@ -148,7 +152,7 @@ class CacheClient:
                 raise CacheProtocolError("Respuesta de cache para otra solicitud")
             if slot.reply is None:
                 slot.reply = reply
-                slot.wake.set()
+                self._condition.notify_all()
         return True
 
     def _call(self, method, resource, client_id, job_id, *, source=None, **fields):
@@ -169,39 +173,39 @@ class CacheClient:
             except Exception as error:
                 raise CacheUnavailable(str(error)) from error
             deadline = time.monotonic() + self.rpc_timeout
-            while not self._stopped.is_set():
-                with self._lock:
+            with self._condition:
+                while not self._stopped.is_set():
                     reply, error = slot.reply, slot.error
                     connected, finished, received = slot.connected, slot.finished, slot.received
                     finished_at = slot.finished_at
-                    slot.wake.clear()
-                if error is not None:
-                    if isinstance(error, CacheProtocolError):
-                        raise error
-                    raise CacheUnavailable(str(error)) from error
-                if reply is not None:
-                    if reply.get("status") == "BUSY":
-                        raise CacheUnavailable(reply.get("reason", reply.get("error", "Cache sin capacidad")))
-                    if reply.get("status") == "ERROR":
-                        raise CacheProtocolError(reply.get("reason", reply.get("error", "Cache rechazo la solicitud")))
-                    if reply.get("status") != "HIT":
-                        # A SET's source handler must release its file before the
-                        # caller can safely retire the source later in the job.
-                        if source is None or not connected or finished:
+                    if error is not None:
+                        if isinstance(error, CacheProtocolError):
+                            raise error
+                        raise CacheUnavailable(str(error)) from error
+                    if reply is not None:
+                        if reply.get("status") == "BUSY":
+                            raise CacheUnavailable(reply.get("reason", reply.get("error", "Cache sin capacidad")))
+                        if reply.get("status") == "ERROR":
+                            raise CacheProtocolError(reply.get("reason", reply.get("error", "Cache rechazo la solicitud")))
+                        if reply.get("status") != "HIT":
+                            # A SET's source handler must release its file before the
+                            # caller can safely retire the source later in the job.
+                            if source is None or not connected or finished:
+                                return reply, received
+                        elif finished:
+                            if received is None or any(reply.get(k) != received[k] for k in ("size", "sha256")):
+                                raise CacheProtocolError("HIT y archivo recibido no coinciden")
                             return reply, received
-                    elif finished:
-                        if received is None or any(reply.get(k) != received[k] for k in ("size", "sha256")):
-                            raise CacheProtocolError("HIT y archivo recibido no coinciden")
-                        return reply, received
-                # Active sockets enforce read/write-idle timeouts. Do not put a
-                # whole-file deadline on a transfer that is still progressing.
-                # SET still needs the cache's hash/fsync/journal commit after
-                # its source stream finishes. Give that reply its own bounded
-                # wait instead of reusing a deadline from before a large upload.
-                reply_deadline = finished_at + self.idle_timeout if source is not None and finished else deadline
-                if (not connected or finished) and time.monotonic() >= reply_deadline:
-                    raise CacheUnavailable("La cache no completo la solicitud")
-                slot.wake.wait(0.1)
+                    # Active sockets enforce read/write-idle timeouts. Do not put a
+                    # whole-file deadline on a transfer that is still progressing.
+                    # SET still needs the cache's hash/fsync/journal commit after
+                    # its source stream finishes. Give that reply its own bounded
+                    # wait instead of reusing a deadline from before a large upload.
+                    reply_deadline = finished_at + self.idle_timeout if source is not None and finished else deadline
+                    if (not connected or finished) and time.monotonic() >= reply_deadline:
+                        raise CacheUnavailable("La cache no completo la solicitud")
+                    delay = reply_deadline - time.monotonic() if not connected or finished else None
+                    self._condition.wait(None if delay is None else max(0, delay))
             raise DownloadCancelled()
         finally:
             with self._lock:
@@ -253,22 +257,24 @@ class CacheClient:
         return reply
 
     def close(self):
-        self._stopped.set()
+        with self._condition:
+            self._stopped.set()
+            self._condition.notify_all()
+            for connection in self._connections:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        try:
+            self._server.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self._server.close()
-        with self._lock:
-            slots = list(self._requests.values())
-            for slot in slots:
-                slot.wake.set()
-                if slot.connection is not None:
-                    try:
-                        slot.connection.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
         if self._thread.ident is not None and self._thread is not threading.current_thread():
-            self._thread.join(self.idle_timeout + 1)
+            self._thread.join()
         with self._lock:
             handlers = list(self._handlers)
         for handler in handlers:
-            handler.join(self.idle_timeout + 1)
-        # The work loop owns publisher close, because Pika connections are
-        # thread-affine and this method may be invoked by a signal handler.
+            if handler is not threading.current_thread():
+                handler.join()
+        # The work loop owns publisher close; Pika connections are thread-affine.

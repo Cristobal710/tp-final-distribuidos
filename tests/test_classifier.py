@@ -59,6 +59,9 @@ class FakeControlInput:
     def deliver(self, message):
         self.callback(message, noop, noop)
 
+    def resume_consuming(self):
+        pass
+
 
 class FakeControlOutput:
 
@@ -120,6 +123,9 @@ class FakeClassificationQueue:
 
     def _nack(self):
         self.nacks += 1
+
+    def resume_consuming(self):
+        pass
 
 
 class FakeOutputQueue:
