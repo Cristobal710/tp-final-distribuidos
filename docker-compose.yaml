@@ -611,10 +611,10 @@ services:
     depends_on:
       - gateway
     environment:
-      <<: *dataset
       SERVER_HOST: gateway
       MAX_BATCH_ROWS: 100
       RESULT_DIR: /results
+      DATASET_ROWS_PER_PATTERN: 0
     volumes:
       - ./results/client_0:/results
 

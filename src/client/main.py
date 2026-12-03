@@ -1,4 +1,5 @@
 import contextlib
+import itertools
 import logging
 import os
 import shutil
@@ -88,8 +89,12 @@ def main():
         client.connect()
         receiver = ResultReceiver(client.socket, RESULT_DIR, client.stop)
         receiver.start()
-        rows = (local_rows(LOCAL_DATASET_DIR, parse_list(CLIENT_COLUMNS) or None, PARQUET_ROWS_PER_READ)
-                if LOCAL_DATASET_DIR else rows_of(dataset, client))
+        if LOCAL_DATASET_DIR:
+            rows = local_rows(LOCAL_DATASET_DIR, parse_list(CLIENT_COLUMNS) or None, PARQUET_ROWS_PER_READ)
+            if DATASET_ROWS_PER_PATTERN > 0:
+                rows = itertools.islice(rows, DATASET_ROWS_PER_PATTERN)
+        else:
+            rows = rows_of(dataset, client)
         client.send_rows(rows)
         receiver.wait(RESULT_TIMEOUT_SECONDS)
         Path(RESULT_DIR, "summary.json").write_text(json.dumps({
