@@ -1,4 +1,3 @@
-"""The existing Bully election, independent of Docker restart policy."""
 import logging
 import math
 import time
@@ -60,8 +59,6 @@ class Bully:
                 received = self._transport.receive_nowait()
             if self._stopping:
                 break
-            # A full batch may leave healthy replies waiting. Keep probes and
-            # stop handling active, but defer expiry until the backlog clears.
             self._receive_backlog = handled == MAX_RECEIVE_BATCH
             self.tick()
 

@@ -1,4 +1,3 @@
-"""Correlated cache RPCs and the downloader's bounded TCP transfer endpoint."""
 import logging
 import math
 import socket
@@ -101,8 +100,6 @@ class CacheClient:
                     raise CacheProtocolError("Cambio la imagen solicitada")
                 if request.get("sha256") and digest != request["sha256"]:
                     raise CacheProtocolError("Cache devolvio otro contenido")
-                # Only the handler that claims this slot may complete or clear
-                # it. A duplicate connection must not finish the original one.
                 slot = candidate
                 slot.connection, slot.connected = connection, True
                 self._condition.notify_all()
@@ -159,7 +156,6 @@ class CacheClient:
         if self._stopped.is_set():
             raise DownloadCancelled()
         request = cache_protocol.request(method, resource, client_id, job_id, self.requester_id, **fields)
-        # Invalid metadata is a protocol failure, not a retryable broker outage.
         body = cache_protocol.encode(request)
         slot = _Request(request, source=source)
         request_id = request["request_id"]
@@ -188,19 +184,12 @@ class CacheClient:
                         if reply.get("status") == "ERROR":
                             raise CacheProtocolError(reply.get("reason", reply.get("error", "Cache rechazo la solicitud")))
                         if reply.get("status") != "HIT":
-                            # A SET's source handler must release its file before the
-                            # caller can safely retire the source later in the job.
                             if source is None or not connected or finished:
                                 return reply, received
                         elif finished:
                             if received is None or any(reply.get(k) != received[k] for k in ("size", "sha256")):
                                 raise CacheProtocolError("HIT y archivo recibido no coinciden")
                             return reply, received
-                    # Active sockets enforce read/write-idle timeouts. Do not put a
-                    # whole-file deadline on a transfer that is still progressing.
-                    # SET still needs the cache's hash/fsync/journal commit after
-                    # its source stream finishes. Give that reply its own bounded
-                    # wait instead of reusing a deadline from before a large upload.
                     reply_deadline = finished_at + self.idle_timeout if source is not None and finished else deadline
                     if (not connected or finished) and time.monotonic() >= reply_deadline:
                         raise CacheUnavailable("La cache no completo la solicitud")
@@ -277,4 +266,3 @@ class CacheClient:
         for handler in handlers:
             if handler is not threading.current_thread():
                 handler.join()
-        # The work loop owns publisher close; Pika connections are thread-affine.

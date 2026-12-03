@@ -1,10 +1,3 @@
-"""Disk-backed Q2 coverage and pending client deliveries.
-
-The gateway stays alive in the supported recovery model. Keeping both received
-bytes and work waiting for a client on disk prevents large images or a slow
-socket from filling memory or blocking the RabbitMQ consumer.
-"""
-
 import hashlib
 import json
 import sqlite3
@@ -130,7 +123,6 @@ class ImageSpool:
             return self._db.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0]
 
     def discard_client(self, client_id, active_image=None):
-        """Release a terminal session's files, except its running sender's file."""
         with self._lock, self._db:
             condition = "client=?"
             parameters = (client_id,)

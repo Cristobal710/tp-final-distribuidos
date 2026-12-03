@@ -1,5 +1,3 @@
-"""Q2 v2: bounded binary result frames and immutable publication evidence."""
-
 import json
 import struct
 

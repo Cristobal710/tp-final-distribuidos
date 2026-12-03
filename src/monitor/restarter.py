@@ -57,7 +57,6 @@ class BackgroundRestarter:
         return self.submit(name)
 
     def submit(self, name, eligible=lambda: True):
-        """Return a completion handle only for admitted work; never queue it."""
         with self._lock:
             if (self._closed or name in self._running
                     or len(self._running) >= self._max_concurrent or not eligible()):
@@ -76,7 +75,6 @@ class BackgroundRestarter:
         error = None
         try:
             with self._lock:
-                # Demotion/stop can happen after admission but before dispatch.
                 if self._closed or not eligible() or not future.set_running_or_notify_cancel():
                     future.cancel()
                     return
@@ -92,7 +90,6 @@ class BackgroundRestarter:
             future.set_exception(error)
 
     def close(self, timeout=30):
-        """Stop admission and drain workers within one total shutdown budget."""
         deadline = time.monotonic() + timeout
         with self._lock:
             self._closed = True

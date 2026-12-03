@@ -1,4 +1,3 @@
-/* Compact architecture lanes with space reserved for expanded replica groups. */
 (function (root, factory) {
   const api = factory();
   if (typeof module === "object" && module.exports) module.exports = api;
@@ -42,7 +41,6 @@
 
   function layoutKey(nodes, records) {
     const groups = new Set(nodes.map((node) => node.record.group));
-    // Exclude status, labels and metrics: polling must never rearrange the view.
     return JSON.stringify([
       nodes
         .map(({ id, record }) => [id, record.group, nodeSize(record)])
@@ -95,12 +93,8 @@
         REPLICA_GAP * (sizes.length - 1);
       const x = slot.anchor.x * HORIZONTAL_SCALE;
       const collapsedHeight = slot.anchor.count > 1 ? 110 : sizes[0].height;
-      // Expansion starts where the collapsed card started, rather than opening
-      // a gap around the average replica position and moving the whole stage.
       let top = slot.anchor.y * VERTICAL_SCALE - collapsedHeight / 2;
       for (const previous of placed) {
-        // Control queues sit between normal lanes, so comparing x equality
-        // alone would allow them to overlap their adjacent stage.
         if (
           Math.abs(x - previous.x) <
           (width + previous.width) / 2 + HORIZONTAL_GAP

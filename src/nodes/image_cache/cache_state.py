@@ -1,4 +1,3 @@
-"""Single-writer cache state. Call only while holding CacheStorage's lock."""
 import copy
 import fcntl
 import json
@@ -19,7 +18,6 @@ INITIALIZE_WAIT_SECONDS = 5.0
 
 
 class CacheStorage:
-    """The stable lock inode protects replay, file workers and journal writes."""
     def __init__(self, directory, *, require_mount=False):
         self.directory = Path(directory)
         self.require_mount = require_mount
@@ -42,7 +40,6 @@ class CacheStorage:
 
     @classmethod
     def initialize(cls, directory, *, require_mount=False):
-        """Initialize an empty volume once; existing leaders need no setup lock."""
         directory = Path(directory)
         if not require_mount:
             directory.mkdir(parents=True, exist_ok=True)
@@ -64,8 +61,6 @@ class CacheStorage:
             temporary = directory / '.volume.json.tmp'
             if any(entry.name not in ('leader.lock', 'init.lock', temporary.name) for entry in directory.iterdir()):
                 raise RuntimeError("Refusing to initialize a nonempty unmarked cache")
-            # This reserved temporary is the only residue allowed from an
-            # interrupted first setup; actual unmarked cache data is rejected.
             temporary.unlink(missing_ok=True)
             try:
                 with temporary.open('x') as target:
@@ -108,7 +103,6 @@ class CacheStorage:
     def recover(self):
         if not self.owned:
             raise RuntimeError("Storage lock must precede journal construction/replay")
-        # JsonlRecoveryLog can create directories and truncate torn tails.
         self.state = CacheState(JsonlRecoveryLog(self.directory / 'global_log'),
                                 JsonlRecoveryLog(self.directory / 'clients_log'),
                                 ImageStore(self.directory))
@@ -116,7 +110,6 @@ class CacheStorage:
         return self.state
 
     def release(self):
-        # Caller must first stop/join every user of state/files, including transfers.
         self.state = None
         if self._lock is not None:
             descriptor, self._lock = self._lock, None

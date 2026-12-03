@@ -1,4 +1,3 @@
-"""Q2 durable jobs: cache coordination, bounded HTTP attempts and file publication."""
 import hashlib
 import logging
 import math
@@ -248,7 +247,6 @@ class ImageDownloader(ClientCleanup):
             if job.selected is not None:
                 raise ValueError("Resultado seleccionado repetido")
             descriptor = record["descriptor"]
-            # Encoding performs the full shared descriptor validation.
             q2_stream.encode_frame("SKIP" if descriptor["outcome"] == "skip" else "BEGIN", descriptor)
             if (descriptor["client_id"] != client_id or descriptor["job_id"] != record["job_id"]
                     or descriptor["gateway_id"] != state.gateway_id or descriptor["owner_id"] != self.downloader_id):
@@ -347,7 +345,6 @@ class ImageDownloader(ClientCleanup):
         except DownloadCancelled:
             raise
         except Exception as error:
-            # No publication record is written until every send was confirmed.
             raise CacheUnavailable(f"Publicacion pendiente: {error}") from error
         self._commit(client_id, dict(type="OUTPUT_PUBLISHED", job_id=job_id))
 
@@ -370,8 +367,6 @@ class ImageDownloader(ClientCleanup):
                              for state in self._clients.values() for other in state.jobs.values())
             if not still_used:
                 self._images.delete(reference)
-            # Keep the historical reference in the journal; no need to repeat
-            # deletion/fsync for every previously completed job at each result.
             job.raw = None
 
     def _run_job(self, client_id, job_id):
@@ -379,8 +374,6 @@ class ImageDownloader(ClientCleanup):
         self._check_stop()
         description = {key: job.description[key] for key in ("name", "article_url", "image_url")}
         if not job.registered:
-            # Registration is also an idempotent lookup. Do it after every
-            # restart so a duplicate input cannot bypass description validation.
             status = self._cache.register(client_id, job_id, description)
             job.registered = True
         else:
@@ -430,16 +423,12 @@ class ImageDownloader(ClientCleanup):
         try:
             self._images.check_space()
         except OSError as error:
-            # Admission failure precedes HTTP_STARTED. Retain the job and
-            # retry when disk space returns without spending the origin budget.
             raise CacheUnavailable(f"Almacenamiento local sin capacidad: {error}") from error
         self._commit(client_id, dict(type="WIKIMEDIA_ATTEMPT_STARTED", job_id=job_id,
                                      attempt=job.attempts + 1, started_at=self._clock()))
         try:
             reference = self._download_image(image_url, store=self._images, stop_event=self._stopping)
         except OSError as error:
-            # A known local-write failure is not an interrupted origin request.
-            # Preserve that distinction through restart, including attempt five.
             self._commit(client_id, dict(type="INFRASTRUCTURE_FAILED", job_id=job_id, reason=str(error)[:256]))
             raise
         except DownloadError as error:

@@ -129,8 +129,6 @@ class Server:
                 return not session.failed
             if not session.wakeup.wait(client_socket):
                 continue
-            # ALL_DONE can reach the client just before its sender marks done.
-            # Serialize with that sender before interpreting the client's EOF.
             with session.lock:
                 if session.done.is_set():
                     return not session.failed

@@ -1,6 +1,8 @@
+import argparse
 import os
 import re
 import sys
+from zipfile import BadZipFile, ZipFile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 COUNTS_FILE = os.path.join(ROOT, "nodes.env")
@@ -92,6 +94,7 @@ STATEFUL_NODES = ("classifier", "filter_biography", "image_downloader", "text_pr
 DOCKER_SOCKET = "/var/run/docker.sock"
 KAGGLE = "kaggle"
 DATASETS_DIR = os.path.join(ROOT, "datasets")
+LOCAL_ZIP_FILE = os.path.join(DATASETS_DIR, "distr_dataset.zip")
 DEFAULT_CLIENTS = [(KAGGLE, 0)]
 CLIENT_KEY = re.compile(r"CLIENT_AMOUNT|CLIENT_\d+_(DATA|ROWS)")
 
@@ -117,7 +120,7 @@ def read_counts(path):
     return {key: int(value) for key, value in counts.items()}
 
 
-def read_clients(path, datasets_dir=DATASETS_DIR):
+def read_clients(path, datasets_dir=DATASETS_DIR, local_zip=False):
     values = {key: value for key, value in read_env(path).items() if CLIENT_KEY.fullmatch(key)}
     amount = values.get("CLIENT_AMOUNT", "")
     if not amount.isdigit() or int(amount) < 1:
@@ -132,15 +135,27 @@ def read_clients(path, datasets_dir=DATASETS_DIR):
         source, rows = values[f"CLIENT_{index}_DATA"], values[f"CLIENT_{index}_ROWS"]
         if not rows.isdigit():
             raise ValueError(f"CLIENT_{index}_ROWS tiene que ser un entero mayor o igual a 0: {rows!r}")
-        if source != KAGGLE and (not source or not source.replace("_", "").replace("-", "").isalnum()
+        if not local_zip and source != KAGGLE and (not source or not source.replace("_", "").replace("-", "").isalnum()
                                  or not os.path.isdir(os.path.join(datasets_dir, source))):
             raise ValueError(f"CLIENT_{index}_DATA tiene que ser {KAGGLE} o una carpeta de datasets/: {source!r}")
         clients.append((source, int(rows)))
     return clients
 
 
-def client_service(index, source, rows):
-    local = source != KAGGLE
+def validate_local_zip(path):
+    with ZipFile(path) as archive:
+        for language in ("en", "fr"):
+            name = f"{language}wiki/data/{language}wiki_namespace_0_00000.parquet"
+            try:
+                member = archive.getinfo(name)
+            except KeyError:
+                raise ValueError(f"Falta el archivo del dataset en el ZIP: {name}") from None
+            if member.is_dir():
+                raise ValueError(f"El archivo del dataset en el ZIP es un directorio: {name}")
+
+
+def client_service(index, source, rows, local_zip=False):
+    local = source != KAGGLE and not local_zip
     return (f"  client_{index}:\n"
             f"    build:\n"
             f"      context: ./src\n"
@@ -154,9 +169,11 @@ def client_service(index, source, rows):
             f"      MAX_BATCH_ROWS: 100\n"
             f"      RESULT_DIR: /results\n"
             f"      DATASET_ROWS_PER_PATTERN: {rows}\n"
+            + ("      LOCAL_DATASET_ZIP: /datasets/distr_dataset.zip\n" if local_zip else "")
             + (f"      LOCAL_DATASET_DIR: /datasets/{source}\n" if local else "")
             + f"    volumes:\n"
             f"      - ./results/client_{index}:/results\n"
+            + ("      - ./datasets/distr_dataset.zip:/datasets/distr_dataset.zip:ro\n" if local_zip else "")
             + ("      - ./datasets:/datasets:ro\n" if local else "")
             + "\n")
 
@@ -226,7 +243,7 @@ def chaos_service(targets):
             f"      - {DOCKER_SOCKET}:{DOCKER_SOCKET}\n\n")
 
 
-def render(counts, clients=DEFAULT_CLIENTS):
+def render(counts, clients=DEFAULT_CLIENTS, local_zip=False):
     header = HEADER
     for key in ("CLASSIFIER_AMOUNT", "FILTER_BIOGRAPHY_AMOUNT", "IMAGE_DOWNLOADER_AMOUNT", "COMPARATOR_AMOUNT"):
         header = header.replace(f"{{{key}}}", str(counts[key]))
@@ -241,14 +258,26 @@ def render(counts, clients=DEFAULT_CLIENTS):
     header = header.replace("{CLIENT_CONTROL_NODES}", ",".join(subscribers))
     monitor_names = [f"monitor_{index}" for index in range(counts["MONITOR_AMOUNT"])]
     monitors = "".join(monitor_service(index, counts, watched) for index in range(counts["MONITOR_AMOUNT"]))
-    client_services = "".join(client_service(index, source, rows) for index, (source, rows) in enumerate(clients))
+    client_services = "".join(client_service(index, source, rows, local_zip)
+                              for index, (source, rows) in enumerate(clients))
     return header + services + monitors + chaos_service(watched + monitor_names) + client_services + FOOTER
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Genera Docker Compose a partir de nodes.env.")
+    parser.add_argument("--local-zip", action="store_true", help="Usa datasets/distr_dataset.zip en todos los clientes.")
+    args = parser.parse_args(argv)
     try:
-        compose = render(read_counts(COUNTS_FILE), read_clients(COUNTS_FILE))
-    except ValueError as e:
+        clients = read_clients(COUNTS_FILE, local_zip=args.local_zip)
+        if args.local_zip:
+            validate_local_zip(LOCAL_ZIP_FILE)
+            rows = os.environ.get("DATASET_ROWS_PER_PATTERN")
+            if rows is not None:
+                if not rows.isdigit():
+                    raise ValueError(f"DATASET_ROWS_PER_PATTERN tiene que ser un entero mayor o igual a 0: {rows!r}")
+                clients = [(source, int(rows)) for source, _ in clients]
+        compose = render(read_counts(COUNTS_FILE), clients, args.local_zip)
+    except (OSError, ValueError, BadZipFile) as e:
         print(e, file=sys.stderr)
         return 1
     with open(COMPOSE_FILE, "w", newline="\n", encoding="utf-8") as file:

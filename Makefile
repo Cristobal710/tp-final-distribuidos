@@ -32,8 +32,9 @@ down:
 .PHONY: down
 
 clean: down
-	@if [ -e "$(CURDIR)/.state" ] || [ -L "$(CURDIR)/.state" ]; then \
-		MSYS_NO_PATHCONV=1 docker run --rm --user 0:0 --volume "$(CURDIR):/repo" --entrypoint rm tp-rabbitmq -rf -- /repo/.state; \
+	@if [ -e "$(CURDIR)/.state" ] || [ -L "$(CURDIR)/.state" ] || \
+		[ -e "$(CURDIR)/results" ] || [ -L "$(CURDIR)/results" ]; then \
+		MSYS_NO_PATHCONV=1 docker run --rm --user 0:0 --volume "$(CURDIR):/repo" --entrypoint rm tp-rabbitmq -rf -- /repo/.state /repo/results; \
 	fi
 .PHONY: clean
 
@@ -61,6 +62,21 @@ run: compose
 	docker logs --follow $(CLIENT)
 	test "$$(docker wait $(CLIENT))" = 0
 .PHONY: run
+
+run_local:
+	python3 src/tools/compose/generate_compose.py --local-zip
+	@set -e -o pipefail; \
+		clients=$$(docker compose -f docker-compose.yaml config --services | awk '/^client_[0-9]+$$/'); \
+		test -n "$$clients"; \
+		results=""; for client in $$clients; do results="$$results /results/$$client"; done; \
+		$(CLEAN_RESULTS) $$results; \
+		COMPOSE_HTTP_TIMEOUT=300 docker compose -f docker-compose.yaml up --build --remove-orphans --detach; \
+		log_status=0; docker compose -f docker-compose.yaml logs --follow $$clients || log_status=$$?; \
+		codes=$$(docker wait $$clients); \
+		test -n "$$codes"; \
+		for code in $$codes; do test "$$code" = 0 || exit 1; done; \
+		exit $$log_status
+.PHONY: run_local
 
 hashes:
 	$(TOOLS) build --quiet expected

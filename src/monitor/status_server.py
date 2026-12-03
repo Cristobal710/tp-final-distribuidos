@@ -1,4 +1,3 @@
-"""HTTP readers only access immutable snapshots, never supervision state."""
 import json
 import logging
 import threading
@@ -9,8 +8,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 class StatusSnapshot:
     def __init__(self, clock=time.monotonic):
         self._clock = clock
-        # SIGTERM calls monitor.stop() on the publishing thread; its final
-        # publication must also work if the signal interrupts this tiny lock.
         self._lock = threading.RLock()
         self._published = None
 

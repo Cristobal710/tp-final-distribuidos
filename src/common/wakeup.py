@@ -1,4 +1,3 @@
-"""Wake a blocking socket receiver from another thread."""
 import select
 import socket
 

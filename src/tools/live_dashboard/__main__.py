@@ -1,4 +1,3 @@
-"""Run from the repository root: python3 -m src.tools.live_dashboard."""
 import argparse
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json

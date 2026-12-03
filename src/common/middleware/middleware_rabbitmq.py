@@ -145,7 +145,6 @@ class MessageMiddlewareQueueRabbitMQ(MessageMiddlewareQueue):
                 self._refresh_capacity = None
 
     def resume_consuming(self):
-        """Notify the connection owner after application capacity changes."""
         def refresh():
             if self._refresh_capacity is not None:
                 self._refresh_capacity()

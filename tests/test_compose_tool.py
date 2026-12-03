@@ -1,8 +1,14 @@
+import contextlib
+import io
 import os
+from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
 
+import generate_compose
 from generate_compose import COMPOSE_FILE, COUNT_KEYS, COUNTS_FILE, read_clients, read_counts, render
 
 BASE = {key: 2 for key in COUNT_KEYS} | {"JOIN_Q3_AMOUNT": 1, "TOP20_AMOUNT": 1}
@@ -26,7 +32,10 @@ class GenerateComposeTest(unittest.TestCase):
 
     def test_the_compose_of_the_repo_is_the_generated_one(self):
         with open(COMPOSE_FILE, encoding="utf-8") as file:
-            self.assertEqual(file.read(), render(read_counts(COUNTS_FILE), read_clients(COUNTS_FILE)))
+            compose = file.read()
+        local_zip = "      LOCAL_DATASET_ZIP: /datasets/distr_dataset.zip\n" in compose
+        self.assertEqual(compose, render(read_counts(COUNTS_FILE),
+                                         read_clients(COUNTS_FILE, local_zip=local_zip), local_zip))
 
     def test_changing_a_count_adds_the_instances_and_updates_every_service(self):
         compose = render(BASE | {"CLASSIFIER_AMOUNT": 3})
@@ -229,6 +238,70 @@ class GenerateClientsTest(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as file:
             file.write("".join(f"{key}=3\n" for key in COUNT_KEYS) + "CLIENT_AMOUNT=1\nCLIENT_0_DATA=kaggle\nCLIENT_0_ROWS=0\n")
         self.assertEqual(read_counts(path), {key: 3 for key in COUNT_KEYS})
+
+
+class GenerateLocalZipTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.archive = self.root / "dataset.zip"
+        self.counts = self.root / "nodes.env"
+        self.output = self.root / "compose.yaml"
+        self.configuration = "".join(f"{key}=2\n" for key in sorted(COUNT_KEYS)) + (
+            "CLIENT_AMOUNT=2\nCLIENT_0_DATA=kaggle\nCLIENT_0_ROWS=1000\n"
+            "CLIENT_1_DATA=unavailable_folder\nCLIENT_1_ROWS=3\n")
+        self.counts.write_text(self.configuration)
+        self.output.write_text("previous compose\n")
+
+    def write_archive(self, languages=("en", "fr")):
+        with ZipFile(self.archive, "w") as archive:
+            for language in languages:
+                archive.writestr(f"{language}wiki/data/{language}wiki_namespace_0_00000.parquet", b"PAR1")
+
+    def generate(self):
+        with patch.multiple(generate_compose, COUNTS_FILE=str(self.counts), COMPOSE_FILE=str(self.output),
+                            LOCAL_ZIP_FILE=str(self.archive)), contextlib.redirect_stderr(io.StringIO()) as error:
+            status = generate_compose.main(["--local-zip"])
+        return status, error.getvalue()
+
+    def test_every_client_uses_the_zip_and_keeps_its_own_rows_and_results(self):
+        self.write_archive()
+        status, error = self.generate()
+        self.assertEqual(status, 0, error)
+        compose = self.output.read_text()
+        for index, rows in enumerate((1000, 3)):
+            block = compose.split(f"  client_{index}:\n", 1)[1].split("\n\n", 1)[0]
+            self.assertIn("LOCAL_DATASET_ZIP: /datasets/distr_dataset.zip", block)
+            self.assertIn("- ./datasets/distr_dataset.zip:/datasets/distr_dataset.zip:ro", block)
+            self.assertNotIn("LOCAL_DATASET_DIR", block)
+            self.assertIn(f"DATASET_ROWS_PER_PATTERN: {rows}", block)
+            self.assertIn(f"- ./results/client_{index}:/results", block)
+        self.assertEqual(self.counts.read_text(), self.configuration)
+        with self.assertRaises(ValueError):
+            read_clients(self.counts, self.root)
+
+    def test_missing_invalid_and_truncated_zip_do_not_overwrite_compose(self):
+        for state in ("missing", "invalid", "truncated"):
+            with self.subTest(state=state):
+                if state == "invalid":
+                    self.archive.write_bytes(b"not a ZIP")
+                elif state == "truncated":
+                    self.write_archive()
+                    self.archive.write_bytes(self.archive.read_bytes()[:-22])
+                status, error = self.generate()
+                self.assertEqual(status, 1)
+                self.assertTrue(error)
+                self.assertEqual(self.output.read_text(), "previous compose\n")
+
+    def test_missing_language_fails_before_overwriting_compose(self):
+        for languages, missing in ((("en",), "frwiki"), (("fr",), "enwiki")):
+            with self.subTest(languages=languages):
+                self.write_archive(languages)
+                status, error = self.generate()
+                self.assertEqual(status, 1)
+                self.assertIn(missing, error)
+                self.assertEqual(self.output.read_text(), "previous compose\n")
 
 
 if __name__ == "__main__":

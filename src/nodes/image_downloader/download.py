@@ -1,4 +1,3 @@
-"""One bounded-memory HTTP attempt; the worker journals retries and backoff."""
 import logging
 import math
 import sys
@@ -17,7 +16,6 @@ USER_AGENT = (
 
 
 class DownloadError(Exception):
-    """A permanent origin/response error, eligible for SKIP."""
     retryable = False
 
 
@@ -78,7 +76,6 @@ def _response_chunks(response, stop_event):
     count = 0
     while True:
         _check_cancelled(stop_event)
-        # A read-idle timeout bounds each network read, not the whole image.
         try:
             chunk = response.read1(CHUNK_BYTES)
         except (URLError, OSError, HTTPException) as error:
@@ -97,11 +94,6 @@ def _response_chunks(response, stop_event):
 
 def download_image(image_url, *, store, connect_timeout=10, read_idle_timeout=30,
                    stop_event=None, throttle=None):
-    """Fetch once into ImageStore and return a durable file reference.
-
-    Filesystem errors deliberately escape: a failed disk is not a failed
-    Wikimedia attempt and must never manufacture an exhausted-download SKIP.
-    """
     for value in (connect_timeout, read_idle_timeout):
         if not math.isfinite(value) or value <= 0:
             raise ValueError("El timeout tiene que ser finito y positivo")
@@ -112,7 +104,6 @@ def download_image(image_url, *, store, connect_timeout=10, read_idle_timeout=30
         raise DownloadCancelled()
     _check_cancelled(stop_event)
     with _open(request, connect_timeout) as response:
-        # HTTPResponse owns this socket for urllib HTTP and HTTPS handlers.
         raw = getattr(getattr(response, "fp", None), "raw", None)
         sock = getattr(raw, "_sock", None)
         if sock is not None:

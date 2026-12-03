@@ -1,5 +1,3 @@
-"""Immutable raw image files, committed before any recovery-log reference."""
-
 import errno
 import hashlib
 import os
@@ -11,7 +9,6 @@ from common.protocol.image_stream import CHUNK_BYTES, validate_file
 
 
 def require_space(directory, additional_bytes=0, reserve_bytes=None):
-    """Admission watermark, not a reservation or a maximum image size."""
     if reserve_bytes is None:
         reserve_bytes = int(os.environ.get('IMAGE_DISK_RESERVE_BYTES', '67108864'))
     if any(type(value) is not int or value < 0 for value in (additional_bytes, reserve_bytes)):

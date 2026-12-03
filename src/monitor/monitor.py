@@ -1,4 +1,3 @@
-"""Docker supervision adapter around the shared Bully election."""
 import logging
 import math
 import threading
@@ -37,7 +36,6 @@ class Monitor(Bully):
         return self._status_snapshot
 
     def _publish_status(self, force=False):
-        # Only the event loop publishes; the HTTP thread never reads live dicts.
         try:
             now = self._clock()
             if not force and now - self._status_published_at < min(0.5, self._ping_interval):
@@ -75,8 +73,6 @@ class Monitor(Bully):
 
     def handle(self, message, address):
         super().handle(message, address)
-        # Retain information from packets the monitor already receives. Do not
-        # send requests, change the payload, or change Bully's acceptance rules.
         pong = parse_pong(message)
         if pong is not None:
             target, state = pong[0].rpartition(':')[0], pong[1]
@@ -115,7 +111,6 @@ class Monitor(Bully):
             return
         now = self._clock()
         if self._role == LEADER and now - self._last_tick > self._timeout:
-            # A paused monitor needs a fresh response window before acting on silence.
             self._probe_until = now + self._timeout
             self._next_ping = min(self._next_ping, now)
         self._last_tick = now
@@ -135,7 +130,6 @@ class Monitor(Bully):
         if hasattr(self._restart, "submit"):
             return self._restart.submit(target, eligible=lambda: self._may_restart(
                 target, leadership, self._clock()))
-        # Keep simple synchronous callbacks useful for tests and embedded monitors.
         future = Future()
         try:
             future.set_result(self._restart(target))
@@ -166,7 +160,6 @@ class Monitor(Bully):
             if future.cancelled():
                 continue
             error = future.exception()
-            # An unconfirmed request still needs a complete new silence window.
             grace = self._grace_seconds if error is None else max(self._grace_seconds, self._timeout)
             self._restart_not_before[target] = max(self._restart_not_before.get(target, 0), now + grace)
             elapsed = now - started

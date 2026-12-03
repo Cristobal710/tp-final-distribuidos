@@ -62,7 +62,6 @@ class MessageMiddlewareExchange(MessageMiddleware):
 class MessageMiddlewareQueue(MessageMiddleware):
     @abstractmethod
     def resume_consuming(self):
-        """Notify a paused consumer that application capacity may be available."""
         pass
 
     @abstractmethod

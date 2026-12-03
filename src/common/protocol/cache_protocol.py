@@ -1,5 +1,3 @@
-"""Small typed cache RPC envelopes; mutation identity is independent of attempts."""
-
 import hashlib
 import json
 import uuid

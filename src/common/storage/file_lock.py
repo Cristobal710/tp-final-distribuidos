@@ -1,4 +1,3 @@
-"""Cancellable flock acquisition; the parent always owns the lock descriptor."""
 import fcntl
 import os
 import subprocess
@@ -43,8 +42,6 @@ def acquire_lock(descriptor, condition, cancelled=lambda: False, timeout=None):
             accepted = True
             return True
     finally:
-        # Reap before the caller closes its descriptor: acquisition can race
-        # cancellation, and both processes share this open file description.
         if process.poll() is None:
             process.kill()
         process.wait()
@@ -59,8 +56,6 @@ if __name__ == '__main__':
     import ctypes
     import signal
 
-    # A stopped/killed cache must not leave a lock waiter behind. Check the
-    # parent again after installing PDEATHSIG to cover death during startup.
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
         raise OSError(ctypes.get_errno(), 'prctl(PR_SET_PDEATHSIG) failed')

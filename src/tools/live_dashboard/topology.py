@@ -1,4 +1,3 @@
-"""Configured routes, enriched with current observations, never message probes."""
 import math
 
 from ..compose.generate_compose import NODES
@@ -31,7 +30,6 @@ def number(value, default=0):
 
 
 def choose_observer(reports, elapsed=0):
-    """Only one fresh leader can be authoritative for worker observations."""
     fresh = []
     for report in reports:
         limit = max(5, 3 * number(report.get('ping_interval_seconds'), 1))

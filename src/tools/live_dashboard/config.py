@@ -1,4 +1,3 @@
-"""Local configuration; no shell evaluation or additional Python dependencies."""
 import os
 from pathlib import Path
 import shlex

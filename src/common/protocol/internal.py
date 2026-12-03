@@ -22,7 +22,6 @@ class MsgType(IntEnum):
     FINAL_AVERAGE = 13
     CLIENT_DONE = 14
     Q2_MANIFEST = 15
-    # 16 and 17 were retired with gateway status feedback.
     CLIENT_ABORT = 18
 
 

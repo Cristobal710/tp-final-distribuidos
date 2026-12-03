@@ -1,4 +1,3 @@
-"""Bounded, shared polling of observation APIs. This module sends no UDP."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import copy
@@ -36,7 +35,6 @@ def json_request(url, timeout=1.5, credentials=None):
     if credentials:
         token = base64.b64encode(f'{credentials[0]}:{credentials[1]}'.encode()).decode()
         headers['Authorization'] = f'Basic {token}'
-    # Local observations must not be sent through a system HTTP proxy.
     with build_opener(ProxyHandler({})).open(Request(url, headers=headers), timeout=timeout) as response:
         raw = response.read(8 * 1024 * 1024 + 1)
     if len(raw) > 8 * 1024 * 1024:
@@ -45,7 +43,6 @@ def json_request(url, timeout=1.5, credentials=None):
 
 
 class DockerReader:
-    """GET-only access, scoped by Compose project labels."""
     def __init__(self, project, socket_path='/var/run/docker.sock'):
         self.project = project
         self.socket_path = socket_path
@@ -76,8 +73,6 @@ class DockerReader:
             alive.add(identifier)
             now = time.monotonic()
             cached = self._inspected.get(identifier)
-            # "Up 7 seconds" changes every poll: it must not invalidate all
-            # cached inspections. Container state and identity are sufficient.
             signature = (row.get('State'), row.get('ImageID'))
             if cached is None or cached[0] != signature or now - cached[1] > 30:
                 detail = self._get(f'/containers/{quote(identifier, safe="")}/json')
@@ -118,7 +113,6 @@ class Collector:
         try:
             value = fetch()
         except Exception as error:
-            # No credentials or response bodies in user-facing errors.
             detail = str(error)
             if isinstance(error, PermissionError):
                 detail = 'Docker socket access denied. Run as a user with Docker access.'
@@ -169,8 +163,6 @@ class Collector:
 
     def _queues(self):
         columns = 'name,vhost,state,messages,messages_ready,messages_unacknowledged,consumers'
-        # Pagination avoids truncating large queue lists. Only queue-level fields
-        # are requested; no per-message queries, channel metrics or AMQP traffic.
         rows, page = [], 1
         while True:
             query = urlencode({'columns': columns, 'pagination': 'true', 'page': page, 'page_size': 500})

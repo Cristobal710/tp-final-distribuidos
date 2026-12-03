@@ -1,5 +1,3 @@
-"""One END publication, two durable queue deliveries; no gateway feedback."""
-
 from .middleware_rabbitmq import MessageMiddlewareExchangeRabbitMQ
 
 

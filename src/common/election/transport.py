@@ -48,7 +48,6 @@ class UdpTransport:
         return None
 
     def receive_nowait(self):
-        """Drain a queued datagram without waiting or changing socket state."""
         if select.select([self._socket], [], [], 0)[0]:
             return self._socket.recvfrom(MAX_DATAGRAM_BYTES)
         return None

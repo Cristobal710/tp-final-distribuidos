@@ -296,7 +296,6 @@ class TextProcessor(ClientCleanup):
         return True
 
     def drain(self):
-        """Synchronously flush pending output for tests without starting worker threads."""
         while self._send_one():
             pass
 

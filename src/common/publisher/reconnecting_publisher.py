@@ -14,7 +14,6 @@ class _Request:
 
 
 class ReconnectingPublisher:
-    """One connection owner; confirmed sends and lazy recovery without replay."""
     def __init__(self, open_publisher):
         self._open = open_publisher
         self._operations = threading.Lock()
@@ -64,8 +63,6 @@ class ReconnectingPublisher:
             self._requests.append(request)
             self._condition.notify_all()
             if self._publisher is not None:
-                # Wakes process_events(None); all actual connection operations
-                # continue on its owner thread.
                 try:
                     self._publisher.run_in_consumer_thread(lambda: None)
                 except BaseException:
@@ -120,8 +117,6 @@ class ReconnectingPublisher:
         except BaseException as error:
             failure = error
         finally:
-            # Stop admission before draining, so submissions cannot race the
-            # owner's final completion notifications.
             with self._condition:
                 self._accepting = False
                 pending = list(self._requests)

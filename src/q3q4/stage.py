@@ -255,7 +255,6 @@ class Stage(ClientCleanup):
         return False
 
     def drain(self):
-        """Synchronously flush pending work for tests without starting worker threads."""
         while self.work_once():
             pass
 

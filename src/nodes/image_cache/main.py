@@ -93,8 +93,6 @@ def main(argv=None):
                 election_thread.join()
 
         cleanup.callback(shutdown)
-        # Configuration and local storage are valid. Remain responsive while the
-        # existing bounded RabbitMQ bootstrap waits; cleanup also covers its errors.
         heartbeat.start()
         declare_control_queues(host, controls, downloaders)
         declare_q2_marker_routes(host, gateway_ids,

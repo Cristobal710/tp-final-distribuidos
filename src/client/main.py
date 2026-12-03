@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 
 from sender import Client
-from dataset import KaggleDataset, read_rows
+from dataset import KaggleDataset, ZipDataset, read_rows
 from dataset.local import local_rows
 from receiver import ResultReceiver
 
@@ -32,6 +32,7 @@ DOWNLOAD_FILES_AHEAD = int(os.environ["DOWNLOAD_FILES_AHEAD"])
 DOWNLOAD_POLL_SECONDS = float(os.environ["DOWNLOAD_POLL_SECONDS"])
 DOWNLOAD_STOP_TIMEOUT_SECONDS = float(os.environ["DOWNLOAD_STOP_TIMEOUT_SECONDS"])
 LOCAL_DATASET_DIR = os.environ.get("LOCAL_DATASET_DIR", "")
+LOCAL_DATASET_ZIP = os.environ.get("LOCAL_DATASET_ZIP", "")
 RESULT_DIR = os.environ.get("RESULT_DIR", "/tmp/results")
 RESULT_TIMEOUT_SECONDS = float(os.environ.get("RESULT_TIMEOUT_SECONDS", "7200"))
 
@@ -60,13 +61,15 @@ def rows_of(dataset, client):
                     break
 
 
-# Baja el dataset y lo manda al gateway, cortando limpio ante SIGTERM y borrando lo bajado al final.
+# Lee el dataset y lo manda al gateway, cortando limpio ante SIGTERM y borrando lo bajado al final.
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     download_dir = None
     dataset = None
-    if not LOCAL_DATASET_DIR:
+    if LOCAL_DATASET_ZIP:
+        dataset = ZipDataset(LOCAL_DATASET_ZIP, parse_list(DATASET_FILE_PATTERNS), DATASET_FILES_PER_PATTERN)
+    elif not LOCAL_DATASET_DIR:
         os.makedirs(DOWNLOAD_DIR, exist_ok=True)
         download_dir = tempfile.mkdtemp(prefix="dataset-", dir=DOWNLOAD_DIR)
         dataset = KaggleDataset(
@@ -89,7 +92,7 @@ def main():
         client.connect()
         receiver = ResultReceiver(client.socket, RESULT_DIR, client.stop)
         receiver.start()
-        if LOCAL_DATASET_DIR:
+        if LOCAL_DATASET_DIR and not LOCAL_DATASET_ZIP:
             rows = local_rows(LOCAL_DATASET_DIR, parse_list(CLIENT_COLUMNS) or None, PARQUET_ROWS_PER_READ)
             if DATASET_ROWS_PER_PATTERN > 0:
                 rows = itertools.islice(rows, DATASET_ROWS_PER_PATTERN)

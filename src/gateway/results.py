@@ -34,7 +34,6 @@ class _Session:
 
 
 class Results:
-    """Passively stage system output and forward it on the client's socket."""
 
     def __init__(self, open_queue, expected_origins, *, gateway_id=0,
                  spool_directory=None, max_image_senders=2):
@@ -112,7 +111,6 @@ class Results:
         self._closed = True
 
     def wait_idle(self, timeout=5):
-        """Synchronize delivery in tests, excluding incomplete image streams."""
         deadline = time.monotonic() + timeout
         with self._condition:
             while self._busy_clients or self._spool.pending():
@@ -142,9 +140,6 @@ class Results:
                 session.wakeup.close()
                 if session.failed:
                     self._failed.add(client_id)
-            # Serialize with intake and sender claims. A running sender retains
-            # its file until complete(); other partial/queued images cannot be
-            # completed once their client has disconnected.
             with self._condition:
                 self._spool.discard_client(client_id, self._active_images.get(client_id))
                 self._condition.notify_all()
@@ -228,7 +223,6 @@ class Results:
             ack()
             return
         except (OSError, sqlite3.Error):
-            # No ACK: the broker retains the only unstaged copy on disk pressure.
             logging.exception("No se pudo guardar el resultado en disco")
             nack()
             return
@@ -283,8 +277,6 @@ class Results:
                     self._deliver_message(session, kind, value)
             except (OSError, ConnectionError, external.ProtocolError) as error:
                 logging.error("Cliente %s: fallo entregando resultados: %s", client_id, error)
-                # A Q2 raw body may already have started. Never inject an ERROR
-                # frame into it; closing the socket leaves no ambiguous boundary.
                 self._fail(session)
 
     @staticmethod

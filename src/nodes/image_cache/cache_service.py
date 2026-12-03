@@ -1,4 +1,3 @@
-"""One cache state owner, one broker consumer, bounded TCP/reply workers."""
 import logging
 import errno
 import math
@@ -97,7 +96,6 @@ class ImageCacheService:
                 finally:
                     self._ready(False)
                     self.storage.release()
-                # Retry only failed serving sessions. Demotion has no cooldown.
                 retry_at = (time.monotonic() + 0.5 if self.elected.is_set()
                             and generation == self._generation else 0)
         finally:
@@ -147,7 +145,6 @@ class ImageCacheService:
             self._close_sockets()
             consumer.join()
             self._transfers.shutdown(wait=True, cancel_futures=True)
-            # Connection lifecycle stays on the same reply-worker thread as send().
             try:
                 self._replies.submit(self._close_publishers).result()
             finally:
@@ -171,8 +168,6 @@ class ImageCacheService:
             self._consumer = consumer
             if self._lease_stop.is_set() or self.stopping.is_set() or not self.elected.is_set():
                 return
-            # The callback runs once the consumer loop has registered its
-            # exclusive subscription and starts processing connection events.
             consumer.run_in_consumer_thread(lambda: self._events.put(('ready', None)))
 
             def receive(body, ack, nack):
@@ -285,7 +280,6 @@ class ImageCacheService:
                 self._active[key] = work
                 self._submit(work, 'set', lambda: self._pull(work), self._transfers)
                 self._broker(work, ack)
-                # SET's request is received; completion is only the later SET_OK.
                 work.acknowledge = None
         except ProtocolError as error:
             logging.warning("Solicitud o marcador de cache invalido: %s", error)

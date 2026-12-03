@@ -1,5 +1,3 @@
-"""Bounded metadata and raw-file TCP transfers. Total file size is not a frame size."""
-
 import hashlib
 import json
 import os
@@ -39,7 +37,6 @@ def _send(sock, data, cancelled=None, progress=None):
 
 
 def _read(sock, size, cancelled=None):
-    # Only bounded callers may use this helper.
     result = bytearray(size)
     view = memoryview(result)
     while view:

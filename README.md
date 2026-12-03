@@ -10,7 +10,7 @@ Cada nodo de caché verifica el volumen compartido `.state/q2_cache` al arrancar
 
 `make down`: detiene los contenedores y libera los recursos asociados.
 
-`make clean`: detiene los contenedores y elimina por completo `.state`, incluidos los journals de recuperacion y la cache de imagenes. Usar entre ejecuciones para empezar sin estado anterior, por ejemplo despues de cambiar la cantidad de replicas.
+`make clean`: detiene los contenedores y elimina por completo `.state` y `results`, incluidos los journals de recuperacion, la cache de imagenes y los resultados generados. Usar entre ejecuciones para empezar sin estado anterior, por ejemplo despues de cambiar la cantidad de replicas.
 
 `make logs`: sigue los logs de todos los contenedores.
 
@@ -41,6 +41,12 @@ Requiere Docker, Python 3 e Internet para las imagenes reales. Ver [detalle de l
 
 `make run`: borra los resultados anteriores de `client_0`, inicia los contenedores, sigue los logs del cliente y termina cuando el cliente termina (falla si el cliente sale con error).
 
+`make run_local`: usa `datasets/distr_dataset.zip` directamente, sin descargar el dataset ni extraer archivos a disco. Usa todos los clientes de `nodes.env`, toma su `CLIENT_<n>_ROWS` por defecto y reemplaza su `CLIENT_<n>_DATA` por el ZIP para esta corrida, sin modificar `nodes.env`. Para reemplazar el límite de todos los clientes en esa corrida, usar `DATASET_ROWS_PER_PATTERN=200000 make run_local` (hasta 200.000 filas por idioma y cliente, 400.000 en total por cliente). El valor del host tiene prioridad sobre `CLIENT_<n>_ROWS`; `0` manda todo y un valor inválido detiene el comando antes de borrar resultados o iniciar contenedores.
+
+Cada cliente lee primero los archivos ingleses y después los franceses en orden numérico, con las filas en su orden original. El límite se aplica por idioma: `1000` manda hasta 1000 filas inglesas y 1000 francesas; `0` manda todo. Todos los clientes leen el mismo dataset de forma independiente.
+
+El comando valida que el ZIP se pueda abrir y contenga el primer archivo de ambos idiomas antes de borrar resultados o iniciar contenedores; luego borra los resultados de todos los clientes, construye/inicia el sistema, sigue sus logs y espera a que terminen todos. Falla si algún cliente sale con error. Las imágenes de Q2 se siguen descargando de Wikimedia cuando no están en caché.
+
 Cada cliente escribe sus resultados en `results/<cliente>/`, un archivo JSONL por consulta (`q1.jsonl` … `q5.jsonl`).
 
 Los puertos de RabbitMQ en el host se configuran con `RABBITMQ_HOST_PORT` (`5672` por defecto) y
@@ -50,7 +56,7 @@ Los contenedores siguen conectandose a `rabbitmq:5672` dentro de la red de Docke
 
 ### Cantidad de nodos
 
-La cantidad de instancias de cada nodo se elige en `nodes.env`. `docker-compose.yaml` se genera a partir de ese archivo, así que no hay que editarlo a mano. `make up`, `make run` y `make run-subsets` lo regeneran solos, y `make compose` lo regenera sin levantar nada. Al bajar una cantidad, las instancias que sobran se borran al levantar de nuevo. `IMAGE_CACHE_AMOUNT` configura las réplicas de caché (3 por defecto), independientemente de `IMAGE_DOWNLOADER_AMOUNT`. Bully elige un líder y los monitores vigilan ambos grupos. Sigue habiendo un solo gateway.
+La cantidad de instancias de cada nodo se elige en `nodes.env`. `docker-compose.yaml` se genera a partir de ese archivo, así que no hay que editarlo a mano. `make up`, `make run`, `make run_local` y `make run-subsets` lo regeneran solos, y `make compose` lo regenera sin levantar nada. Al bajar una cantidad, las instancias que sobran se borran al levantar de nuevo. `IMAGE_CACHE_AMOUNT` configura las réplicas de caché (3 por defecto), independientemente de `IMAGE_DOWNLOADER_AMOUNT`. Bully elige un líder y los monitores vigilan ambos grupos. Sigue habiendo un solo gateway.
 
 Los clientes también se eligen en `nodes.env`:
 
@@ -58,7 +64,7 @@ Los clientes también se eligen en `nodes.env`:
 |---|---|
 | `CLIENT_AMOUNT` | Cantidad de clientes (`client_0`, `client_1`, ...) |
 | `CLIENT_<n>_DATA` | De dónde saca los datos el cliente `n`: `kaggle` los baja del dataset de Wikimedia, y el nombre de una carpeta de `datasets/` (por ejemplo `client_0`) usa esos archivos locales |
-| `CLIENT_<n>_ROWS` | Filas que manda el cliente `n`. Con `kaggle` es el tope por idioma; con datos locales, el tope total. 0 manda todo |
+| `CLIENT_<n>_ROWS` | Filas que manda el cliente `n`. Con `kaggle` o `make run_local` es el tope por idioma; con una carpeta local, el tope total. 0 manda todo |
 
 Cada cliente de 0 a `CLIENT_AMOUNT - 1` tiene que tener su `DATA` y su `ROWS`. Por ejemplo, un cliente con 1000 filas por idioma de Kaggle y otro con el subset `client_1`:
 
@@ -323,7 +329,7 @@ docker-compose.subsets.yaml  agrega client_1 y hace que cada cliente mande su su
 | `KAGGLE_DATASET` | Dataset de Kaggle | `wikimedia-foundation/wikipedia-structured-contents` |
 | `DATASET_FILE_PATTERNS` | Archivos a bajar, separados por coma. `{:05}` es el número de archivo | inglés y francés |
 | `DATASET_FILES_PER_PATTERN` | Archivos de cada patrón. 0 baja todos | `0` |
-| `DATASET_ROWS_PER_PATTERN` | Máximo de filas a mandar de cada patrón (idioma). 0 manda todas | `0` |
+| `DATASET_ROWS_PER_PATTERN` | Máximo de filas a mandar de cada patrón (idioma). 0 manda todas. En `make run_local`, un valor explícito del host reemplaza `CLIENT_<n>_ROWS` para todos los clientes | `0` |
 | `CLIENT_COLUMNS` | Columnas a mandar, separadas por coma. Vacía manda todas | las 8 que usan las consultas |
 | `PARQUET_ROWS_PER_READ` | Filas por bloque al leer cada archivo | `2048` |
 | `MAX_BATCH_ROWS` | Máximo de filas por batch | `200` |
@@ -335,6 +341,7 @@ docker-compose.subsets.yaml  agrega client_1 y hace que cada cliente mande su su
 | `DOWNLOAD_POLL_SECONDS` | Espera entre intentos de dejar un archivo listo | `0.5` |
 | `DOWNLOAD_STOP_TIMEOUT_SECONDS` | Espera máxima al hilo de descarga al terminar | `5` |
 | `LOCAL_DATASET_DIR` | Directorio Parquet local; si se indica, se usa en lugar de Kaggle | vacío |
+| `LOCAL_DATASET_ZIP` | ZIP local; tiene prioridad sobre Kaggle y `LOCAL_DATASET_DIR`, y conserva el tope por idioma. Lo configura `make run_local` | vacío |
 | `RESULT_DIR` | Directorio de q1–q5.jsonl, imagenes y summary.json | `/tmp/results` |
 | `RESULT_TIMEOUT_SECONDS` | Espera máxima de resultados despues de enviar toda la entrada | `7200` |
 
